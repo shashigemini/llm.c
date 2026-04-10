@@ -12,6 +12,7 @@ dev/data/hellaswag/
 dev/data/mmlu/
 dev/data/tinyshakespeare/
 dev/data/tinystories/
+dev/data/fineweb/
 
 # binaries
 test_gpt2
@@ -34,3 +35,4 @@ dev/cuda/global_norm
 
 # log files
 *.log
+train_gpt2cu.80s*
