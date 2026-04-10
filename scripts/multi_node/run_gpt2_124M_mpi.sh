@@ -40,8 +40,8 @@ nohup mpirun -np 2 -hostfile scripts/multi_node/hosts.txt \
     -i "$train_data_path" \
     -j "$val_data_path" \
     -o $out_dir \
-    -v 10 -s 1 -lg 1 -g 64 \
-    -h 1 \
+    -v 1 -s 1 -lg 1 -g 64 \
+    -h 1 -hm 100 \
     -b 4 -t 1024 \
     -d 2097152 \
     -r 2 \

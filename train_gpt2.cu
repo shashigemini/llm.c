@@ -1395,6 +1395,7 @@ void error_usage() {
     fprintf(stderr, "  -s <int>    sample_every, how often we inference the model (default = 20)\n");
     fprintf(stderr, "  -g <int>    genT, how many steps of inference we do (default = 64)\n");
     fprintf(stderr, "  -h <int>    hellaswag eval run? (default = 0)\n");
+    fprintf(stderr, "  -hm <int>   hellaswag_max_batches: stop eval after this many batches (-1 = all, default = -1)\n");
     // debugging
     fprintf(stderr, "  -a <int>    overfit a single batch? 0/1. useful for debugging\n");
     // numerics
@@ -1449,6 +1450,7 @@ int main(int argc, char *argv[]) {
     int recompute = 1; // recompute during backward setting, 0 = none, 1 = recompute gelu
     int zero_stage = 0; // Zero Optimization Stage for Multi-GPU training
     int hellaswag_eval = 0;
+    int hellaswag_max_batches = -1; // -1 = no limit, evaluate all batches
     // multi-node settings
     int num_processes = 1;  // this should be set by the slurm environment
     int process_rank = 0;  // this should be set by the slurm environment
@@ -1486,6 +1488,7 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'w') { use_master_weights = atoi(argv[i+1]); }
         else if (argv[i][1] == 'z') { zero_stage = atoi(argv[i+1]); }
         else if (argv[i][1] == 'r') { recompute = atoi(argv[i+1]); }
+        else if (argv[i][1] == 'h' && argv[i][2] == 'm') { hellaswag_max_batches = atoi(argv[i+1]); }
         else if (argv[i][1] == 'h') { hellaswag_eval = atoi(argv[i+1]); }
         else if (argv[i][1] == 'k') { lr_scheduler_type = argv[i+1]; }
         else if (argv[i][1] == 'p' && argv[i][2] == 'i') { strcpy(nccl_init_method, argv[i+1]); }
@@ -1632,7 +1635,12 @@ int main(int argc, char *argv[]) {
         evalloader_init(&eval_loader, hellaswag_path, B, T, multi_gpu_config.process_rank, multi_gpu_config.num_processes);
     }
     printf0("| run hellaswag         | %-50s |\n", run_hellaswag ? "yes" : "no");
+    printf0("| hellaswag_max_batches | %-50d |\n", hellaswag_max_batches);
     printf0("+-----------------------+----------------------------------------------------+\n");
+
+    // allocate per-example prediction buffer for detailed HellaSwag logging
+    int hellaswag_can_fit = B / 4; // ASSUMED_NUM_COMPLETIONS == 4
+    int* hellaswag_predictions = (int*)mallocCheck(hellaswag_can_fit * sizeof(int));
 
     // pretty print in a table the multi-gpu configuration as well
     set_zero_configs(&multi_gpu_config, zero_stage, model.num_parameters);
@@ -1734,18 +1742,129 @@ int main(int argc, char *argv[]) {
            ((step > 0 && step % val_loss_every == 0) || last_step)) {
             NvtxRange evaluation_range("evaluation");
             float eval_acc_norm = 0.0f;
+            int total_evaluated = 0; // examples actually run (for accurate denominator with -hm)
             evalloader_reset(&eval_loader);
-            for (int i = 0; i < eval_loader.num_batches; i++) {
-                if (i % 10 == 0) { printf("evaluating HellaSwag: %d/%d\r", i, eval_loader.num_batches); }
+            int max_batches = (hellaswag_max_batches > 0)
+                ? (hellaswag_max_batches < eval_loader.num_batches ? hellaswag_max_batches : eval_loader.num_batches)
+                : eval_loader.num_batches;
+            for (int i = 0; i < max_batches; i++) {
+                if (i % 10 == 0) { printf("evaluating HellaSwag: %d/%d\r", i, max_batches); }
                 evalloader_next_batch(&eval_loader);
                 gpt2_validate(&model, eval_loader.inputs, eval_loader.targets, B, T);
-                int correct = evalloader_stat_losses(&eval_loader, model.cpu_losses);
+                int correct = evalloader_stat_losses_and_predict(&eval_loader, model.cpu_losses, hellaswag_predictions);
                 eval_acc_norm += (float)correct;
+
+                // --- detailed JSONL logging (rank 0 only) ---
+                if (multi_gpu_config.process_rank == 0 && logger.active && tokenizer.init_ok) {
+                    for (int ex = 0; ex < hellaswag_can_fit; ex++) {
+                        if (hellaswag_predictions[ex] == -1) { continue; } // inactive slot
+                        int boff_base = ex * 4;
+
+                        // find context boundary: first t where mask==1 in row boff_base
+                        int context_end = 0;
+                        bool context_found = false;
+                        for (int t = 0; t < T; t++) {
+                            if (eval_loader.mask[boff_base * T + t] == 1) {
+                                context_end = t;
+                                context_found = true;
+                                break;
+                            }
+                        }
+                        if (!context_found) { continue; } // truly inactive, skip
+
+                        // decode context (shared across all 4 rows, use row 0)
+                        char context_str[4096];
+                        int ctx_pos = 0;
+                        context_str[0] = '\0';
+                        for (int t = 0; t < context_end && ctx_pos < 4090; t++) {
+                            int tok = eval_loader.inputs[boff_base * T + t];
+                            const char* piece = tokenizer_decode(&tokenizer, tok);
+                            if (piece) {
+                                int n = snprintf(context_str + ctx_pos, 4096 - ctx_pos, "%s", piece);
+                                if (n > 0) { ctx_pos += n; }
+                            }
+                        }
+
+                        // decode each of the 4 completions
+                        char completion_bufs[4][2048];
+                        const char* completion_ptrs[4];
+                        for (int c = 0; c < 4; c++) {
+                            int boff = boff_base + c;
+                            int pos = 0;
+                            completion_bufs[c][0] = '\0';
+                            for (int t = context_end; t < T && pos < 2042; t++) {
+                                if (eval_loader.mask[boff * T + t] == 0) { continue; }
+                                int tok = eval_loader.inputs[boff * T + t];
+                                const char* piece = tokenizer_decode(&tokenizer, tok);
+                                if (piece) {
+                                    int n = snprintf(completion_bufs[c] + pos, 2048 - pos, "%s", piece);
+                                    if (n > 0) { pos += n; }
+                                }
+                            }
+                            completion_ptrs[c] = completion_bufs[c];
+                        }
+
+                        // build JSON array of per-token log probabilities for the predicted completion
+                        // loss = cross-entropy = -log(p), so log_prob = -loss
+                        char tok_logprobs_json[8192];
+                        int tlp_pos = 0;
+                        tok_logprobs_json[tlp_pos++] = '[';
+                        int pred_boff = boff_base + hellaswag_predictions[ex];
+                        bool first_tok = true;
+                        for (int t = context_end; t < T && tlp_pos < 8150; t++) {
+                            if (eval_loader.mask[pred_boff * T + t] == 0) { continue; }
+                            int tok = eval_loader.inputs[pred_boff * T + t];
+                            float logprob = -model.cpu_losses[pred_boff * T + t];
+                            const char* piece = tokenizer_decode(&tokenizer, tok);
+                            if (!piece) { continue; }
+                            if (!first_tok) { tok_logprobs_json[tlp_pos++] = ','; }
+                            first_tok = false;
+                            // open object and write token string with escaping
+                            int n = snprintf(tok_logprobs_json + tlp_pos, 8192 - tlp_pos, "{\"token\":\"");
+                            tlp_pos += (n > 0) ? n : 0;
+                            // escape token text inline
+                            for (const char* p = piece; *p && tlp_pos < 8180; p++) {
+                                if (*p == '"' || *p == '\\') { tok_logprobs_json[tlp_pos++] = '\\'; }
+                                if (*p == '\n') { tok_logprobs_json[tlp_pos++] = '\\'; tok_logprobs_json[tlp_pos++] = 'n'; }
+                                else if (*p == '\r') { /* skip */ }
+                                else if (*p == '\t') { tok_logprobs_json[tlp_pos++] = '\\'; tok_logprobs_json[tlp_pos++] = 't'; }
+                                else { tok_logprobs_json[tlp_pos++] = *p; }
+                            }
+                            n = snprintf(tok_logprobs_json + tlp_pos, 8192 - tlp_pos, "\",\"logprob\":%.4f}", logprob);
+                            tlp_pos += (n > 0) ? n : 0;
+                        }
+                        tok_logprobs_json[tlp_pos++] = ']';
+                        tok_logprobs_json[tlp_pos] = '\0';
+
+                        logger_log_hellaswag_sample(&logger, step,
+                            context_str, completion_ptrs,
+                            eval_loader.label[ex], hellaswag_predictions[ex],
+                            tok_logprobs_json);
+                    }
+                }
+
+                // count active examples in this batch for the denominator
+                for (int ex = 0; ex < hellaswag_can_fit; ex++) {
+                    int boff_base = ex * 4;
+                    for (int t = 0; t < T; t++) {
+                        if (eval_loader.mask[boff_base * T + t] == 1) { total_evaluated++; break; }
+                    }
+                }
             }
-            // careful because not all ranks may have the exact same allocation of number of examples
+
+            // sync all ranks on CPU before launching the GPU collective to prevent
+            // watchdog timeouts on display-attached GPUs (e.g. Quadro M2000M)
+            #ifdef USE_MPI
+            mpiCheck(MPI_Barrier(MPI_COMM_WORLD));
+            #endif
+
+            // aggregate correct count and evaluated count across all ranks
             eval_acc_norm = multi_gpu_cpu_float_sum(eval_acc_norm, &multi_gpu_config);
-            printf0("HellaSwag: %d/%d = %f\n", (int)eval_acc_norm, eval_loader.num_examples, eval_acc_norm / eval_loader.num_examples);
-            logger_log_eval(&logger, step, eval_acc_norm / eval_loader.num_examples);
+            float total_evaluated_f = multi_gpu_cpu_float_sum((float)total_evaluated, &multi_gpu_config);
+            if (total_evaluated_f > 0) {
+                printf0("HellaSwag: %d/%.0f = %f\n", (int)eval_acc_norm, total_evaluated_f, eval_acc_norm / total_evaluated_f);
+                logger_log_eval(&logger, step, eval_acc_norm / total_evaluated_f);
+            }
         }
 
         // once in a while do model inference to print generated text (only rank 0)
@@ -1896,6 +2015,7 @@ int main(int argc, char *argv[]) {
     free(cpu_logits_raw);
     free(cpu_logits);
     free(gen_tokens);
+    free(hellaswag_predictions);
     multi_gpu_config_free(&multi_gpu_config);
     gpt2_free(&model);
     common_free(model);

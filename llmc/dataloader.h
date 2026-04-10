@@ -508,6 +508,45 @@ int evalloader_stat_losses(EvalLoader *loader, float* losses) {
     return correct;
 }
 
+// Extended version of evalloader_stat_losses that also outputs the model's
+// predicted completion index (0-3) per example in the batch.
+// `predictions` must be a caller-allocated int array of size can_fit_examples.
+// Inactive (empty) slots get prediction = -1.
+// Returns the number of correct predictions, same as evalloader_stat_losses.
+int evalloader_stat_losses_and_predict(EvalLoader *loader, float* losses, int* predictions) {
+    int correct = 0;
+    size_t B = loader->B;
+    size_t T = loader->T;
+    int can_fit_examples = (int) (B / ASSUMED_NUM_COMPLETIONS);
+    for (int i = 0; i < can_fit_examples; i++) {
+        float min_loss = 0.0f;
+        int min_loss_index = -1;
+        char active = 0;
+        for (int b = 0; b < ASSUMED_NUM_COMPLETIONS; b++) {
+            int boff = i * ASSUMED_NUM_COMPLETIONS + b;
+            float average_loss = 0.0f;
+            int count = 0;
+            for (int t = 0; t < (int)T; t++) {
+                if (loader->mask[boff * T + t] == 1) {
+                    active = 1;
+                    average_loss += losses[boff * T + t];
+                    count++;
+                }
+            }
+            if (count > 0) { average_loss /= count; }
+            if (b == 0 || average_loss < min_loss) {
+                min_loss = average_loss;
+                min_loss_index = b;
+            }
+        }
+        predictions[i] = active ? min_loss_index : -1;
+        if (active && (min_loss_index == loader->label[i])) {
+            correct += 1;
+        }
+    }
+    return correct;
+}
+
 void evalloader_free(EvalLoader *loader) {
     free(loader->buffer);
     free(loader->inputs);
