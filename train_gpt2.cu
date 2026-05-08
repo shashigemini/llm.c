@@ -71,6 +71,24 @@ GPT-2 Transformer Neural Net training loop. See README.md for usage.
 #include "llmc/zero.cuh"
 
 // ----------------------------------------------------------------------------
+// Helper for debugging CUDA timeouts and sticky errors
+void syncCheck_(int line, int rank, const char* label = nullptr, int layer = -1) {
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        if (layer != -1) {
+            fprintf(stderr, "[RANK %d][LAYER %d][%s] CUDA error during synchronization at line %d: %s\n", 
+                    rank, layer, label ? label : "sync", line, cudaGetErrorString(err));
+        } else {
+            fprintf(stderr, "[RANK %d][%s] CUDA error during synchronization at line %d: %s\n", 
+                    rank, label ? label : "sync", line, cudaGetErrorString(err));
+        }
+        exit(EXIT_FAILURE);
+    }
+}
+#define syncCheck(rank) syncCheck_(__LINE__, rank)
+#define syncCheckL(rank, label, layer) syncCheck_(__LINE__, rank, label, layer)
+
+// ----------------------------------------------------------------------------
 // global vars for I/O
 char filename_buffer[512];
 
@@ -837,9 +855,11 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
     // total, final loss as the mean over all losses over all (B,T) positions in the batch
     // next: backward the classifier matmul
     matmul_backward(model->acts.scratch_bt4c, grads.wte, NULL, acts.output, acts.lnf, params.wte, NULL, B, T, C, Vp, main_stream);
+    syncCheck(multi_gpu_config.process_rank);
     // backward the final layernorm
     floatX* residual = acts.residual3 + (L-1) * B * T * C; // last residual is in residual3
     layernorm_backward(dresidual, grads.lnfw, grads.lnfb, scratchF, model->acts.scratch_bt4c, residual, params.lnfw, acts.lnf_mean, acts.lnf_rstd, B, T, C, main_stream);
+    syncCheck(multi_gpu_config.process_rank);
 
     // from this point on, we no longer need the values stored in the last residual, so we can reuse that memory as generic
     // scratch for backward computations
@@ -903,8 +923,8 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
             layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C, main_stream);
         }
         matmul_backward(dl_btc, dl_fcw, dl_fcb, dl_bt4c, l_ln2, l_fcw, scratchF, B, T, C, 4 * C, main_stream);
-        // layernorm backward does += to the dresidual, so it correctly accumulates grad from the MLP block above
         layernorm_backward(dresidual, dl_ln2w, dl_ln2b, scratchF, dl_btc, l_residual2, l_ln2w, l_ln2_mean, l_ln2_rstd, B, T, C, main_stream);
+        syncCheckL(multi_gpu_config.process_rank, "MLP_Block", l);
         matmul_backward(dl_btc, dl_attprojw, dl_attprojb, dresidual, l_atty, l_attprojw, scratchF, B, T, C, C, main_stream);
 
         #ifdef ENABLE_CUDNN
@@ -917,11 +937,13 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         floatX* buffer_b = l_fch_pre_gelu;        // this is B x T x 4C, so even larger than what we need
         attention_backward(dl_bt4c, buffer_b, scratchX, buffer_a, dl_btc, l_qkvr, l_att, B, T, C, NH, main_stream);
         #endif
+        syncCheckL(multi_gpu_config.process_rank, "Attention_Block", l);
         if(model->recompute >= 2) {
             layernorm_forward(l_ln1, l_ln1_mean, l_ln1_rstd, residual, l_ln1w, l_ln1b, B, T, C, main_stream);
         }
         // QKV parameter gradients
         matmul_backward(dl_btc, dl_qkvw, dl_qkvb, dl_bt4c, l_ln1, l_qkvw, scratchF, B, T, C, 3 * C, main_stream);
+        syncCheckL(multi_gpu_config.process_rank, "QKV_Block", l);
         // layernorm backward does += to dresidual, so it correctly accumulates gradient for the Attention block above
         layernorm_backward(dresidual, dl_ln1w, dl_ln1b, scratchF, dl_btc, residual, l_ln1w, l_ln1_mean, l_ln1_rstd, B, T, C, main_stream);
 
@@ -945,17 +967,22 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
             };
             multi_gpu_async_reduce_gradient(pointers, nelem, &multi_gpu_config, main_stream);
         }
+        syncCheckL(multi_gpu_config.process_rank, "LayerLoop_End", l);
     }
     encoder_backward(grads.wte, grads.wpe, scratchX, model->workload_indices, model->bucket_info,
                      dresidual, model->inputs, inputs, B, T, C, random_u32(&model->rng_state), main_stream);
+    syncCheck(multi_gpu_config.process_rank);
 
     // Aggregate all gradients that are not part of the transformer blocks
     if(last_step) {
         // reduce all the losses within the current GPU (across all microsteps)
         global_sum_deterministic(model->accumulated_mean_loss, acts.losses, B*T, main_stream);
+        syncCheck(multi_gpu_config.process_rank);
         // reduce loss across GPUs to a single, final float across all microsteps and GPUs
         #if MULTI_GPU
+        syncCheck(multi_gpu_config.process_rank);
         ncclCheck(ncclAllReduce(model->accumulated_mean_loss, model->accumulated_mean_loss, sizeof(float), ncclFloat, ncclAvg, multi_gpu_config.nccl_comm, main_stream));
+        syncCheck(multi_gpu_config.process_rank);
         #endif
         cudaCheck(cudaMemcpyAsync(&model->mean_loss, model->accumulated_mean_loss, sizeof(float), cudaMemcpyDeviceToHost, main_stream));
         // reduce the gradients for non-transformer block parameters
@@ -1993,8 +2020,8 @@ int main(int argc, char *argv[]) {
                 time_elapsed_ms, 100*mfu, bias_corrected_ema_tokens_per_second);
         if(log_gpu_every > 0 && (step + 1) % log_gpu_every == 0) {
             GPUUtilInfo gpu_info = get_gpu_utilization_info();
-            printf0("                  compute %2.1f%% | memory: %2.1f%% | fan: %2d%% | %4d MHz / %4d MHz | %3d W / %3d W | %d°C / %d°C | %s\n",
-                    gpu_info.gpu_utilization, gpu_info.mem_utilization, gpu_info.fan, gpu_info.clock, gpu_info.max_clock, gpu_info.power / 1000, gpu_info.power_limit / 1000,
+            printf0("                  compute %2.1f%% | memory: %2.1f%% | %4d MHz / %4d MHz | %d°C / %d°C | %s\n",
+                    gpu_info.gpu_utilization, gpu_info.mem_utilization, gpu_info.clock, gpu_info.max_clock,
                     gpu_info.temperature, gpu_info.temp_slowdown, gpu_info.throttle_reason);
         }
         logger_log_train(&logger, step, model.mean_loss, step_learning_rate, grad_norm);

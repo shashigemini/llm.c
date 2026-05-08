@@ -8,12 +8,10 @@
 # data directories
 dev/data/__pycache__/
 dev/data/fineweb10B/
-dev/data/hellaswag/
 dev/data/mmlu/
 dev/data/tinyshakespeare/
 dev/data/tinystories/
 dev/data/fineweb/
-
 # binaries
 test_gpt2
 test_gpt2cu

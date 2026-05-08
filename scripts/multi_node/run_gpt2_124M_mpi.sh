@@ -26,11 +26,11 @@ export CUDA_VISIBLE_DEVICES=0
 # export NCCL_IB_DISABLE=0  # use InfiniBand if available
 
 # NOTE: change the following environment variables to match your system - or comment them out if you don't need them
-export NCCL_SOCKET_IFNAME=enp0s31f6
-export OMPI_MCA_btl_tcp_if_include=enp0s31f6
+export NCCL_SOCKET_IFNAME=eth0
+export OMPI_MCA_btl_tcp_if_include=eth0
 # export NCCL_P2P_LEVEL=PXB
 
-nohup mpirun -np 2 -hostfile scripts/multi_node/hosts.txt \
+mpirun -np 2 -hostfile scripts/multi_node/hosts.txt \
     -x NCCL_DEBUG=WARN \
     -x NCCL_SOCKET_IFNAME=$NCCL_SOCKET_IFNAME \
     -x FI_PROVIDER=tcp \
@@ -40,10 +40,10 @@ nohup mpirun -np 2 -hostfile scripts/multi_node/hosts.txt \
     -i "$train_data_path" \
     -j "$val_data_path" \
     -o $out_dir \
-    -v 1 -s 1 -lg 1 -g 64 \
+    -v 10 -s 5 -lg 1 -g 64 \
     -h 1 -hm 100 \
     -b 4 -t 1024 \
-    -d 2097152 \
+    -d 16384 \
     -r 2 \
     -z 1 \
     -c 0.1 \
@@ -53,6 +53,6 @@ nohup mpirun -np 2 -hostfile scripts/multi_node/hosts.txt \
     -n 4 \
     -y 1 \
     -e d6 \
-    -pi mpi > /home/mpiuser/llm.c/dev/data/fineweb/log_gpt2_124M_multi/output.log 2>&1 &
+    -pi mpi
 
 
