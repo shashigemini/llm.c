@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 // Utilities for use in __device__ code
 
 #ifndef CUDA_UTILS_CUH
@@ -57,7 +58,7 @@ __device__ Packed128<ElementType> load128(const ElementType* address) {
 // load a Packed128 from an aligned memory address with streaming cache hint
 template<class ElementType>
 __device__ Packed128<ElementType> load128cs(const ElementType* address) {
-    return Packed128<ElementType>{__ldcs(reinterpret_cast<const int4*>(address))};
+    return Packed128<ElementType>{*reinterpret_cast<const int4*>(address)}; // HIP: no cache-streaming hint
 }
 // store a Packed128 to an aligned memory address
 template<class ElementType>
@@ -67,12 +68,12 @@ __device__ void store128(ElementType* target, Packed128<ElementType> value) {
 // store a Packed128 to an aligned memory address with streaming cache hint
 template<class ElementType>
 __device__ void store128cs(ElementType* target, Packed128<ElementType> value) {
-    __stcs(reinterpret_cast<int4*>(target), value.get_bits());
+    *reinterpret_cast<int4*>(target) = value.get_bits(); // HIP: no cache-streaming hint
 }
 // store a Packed128 to an aligned memory address while caching in L2 but bypassing L1
 template<class ElementType>
 __device__ void store128cg(ElementType* target, Packed128<ElementType> value) {
-    __stcg(reinterpret_cast<int4*>(target), value.get_bits());
+    *reinterpret_cast<int4*>(target) = value.get_bits(); // HIP: no cache-global hint
 }
 
 // short-form typedefs
@@ -96,7 +97,7 @@ size_t sizeof_dtype(DType type) {
         case DType::FP16:
             return sizeof(half);
         case DType::BF16:
-            return sizeof(nv_bfloat16);
+            return sizeof(__hip_bfloat16);
         default: // handle or get compiler warning
             fprintf(stderr, "Unknown datatype\n");
             exit(EXIT_FAILURE);
@@ -104,7 +105,7 @@ size_t sizeof_dtype(DType type) {
 }
 
 DType dtype_of(float* f) { return DType::FP32; }
-DType dtype_of(nv_bfloat16 * f) { return DType::BF16; }
+DType dtype_of(__hip_bfloat16 * f) { return DType::BF16; }
 DType dtype_of(half * f) { return DType::FP16; }
 
 
@@ -127,7 +128,7 @@ __device__ float cast_value<float, half>(half val) {
 }
 
 template<>
-__device__ float cast_value<float, __nv_bfloat16>(__nv_bfloat16 val) {
+__device__ float cast_value<float, __hip_bfloat16>(__hip_bfloat16 val) {
     return __bfloat162float(val);
 }
 
@@ -146,14 +147,14 @@ __global__ void copy_and_cast_kernel(Td* dst, const Ts* src, size_t n, ptrdiff_t
 // warp-level reduction for summing values
 __device__ inline float warpReduceSum(float val) {
     for (int offset = 16; offset > 0; offset /= 2) {
-        val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
+        val += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, val, offset);
     }
     return val;
 }
 // warp-level reduction for finding the maximum value
 __device__ inline float warpReduceMax(float val) {
     for (int offset = 16; offset > 0; offset /= 2) {
-        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFF, val, offset));
+        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, val, offset));
     }
     return val;
 }
@@ -200,9 +201,9 @@ __global__ void global_sum_single_block_kernel(float* result, const Float* value
 }
 
 template<class Float>
-void global_sum_deterministic(float* result, const Float* values, int count, cudaStream_t stream) {
+void global_sum_deterministic(float* result, const Float* values, int count, hipStream_t stream) {
     global_sum_single_block_kernel<<<1, 1024, 0, stream>>>(result, values, count);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // ----------------------------------------------------------------------------
@@ -212,12 +213,12 @@ void global_sum_deterministic(float* result, const Float* values, int count, cud
 // returns a status code. 0 = OK, 1 = fell back to managed memory
 int cudaMallocConditionallyManaged(void** out, size_t bytes, const char *file, int line) {
     // try to allocate
-    cudaError_t err = cudaMalloc(out, bytes);
-    if(err == cudaErrorMemoryAllocation) {
+    hipError_t err = hipMalloc(out, bytes);
+    if(err == hipErrorOutOfMemory) {
         // if we OOM, fallback to a managed allocation. slower but at least won't crash.
-        cudaGetLastError(); // reset the error before the next API call
-        cudaCheck_(cudaMallocManaged(out, bytes), file, line);
-        cudaCheck_(cudaMemAdvise(*out, bytes, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId), file, line);
+        hipGetLastError(); // reset the error before the next API call
+        cudaCheck_(hipMallocManaged(out, bytes), file, line);
+        cudaCheck_(hipMemAdvise(*out, bytes, hipMemAdviseSetPreferredLocation, hipCpuDeviceId), file, line);
         return 1;
     } else {
         cudaCheck_(err, file, line);
@@ -266,7 +267,7 @@ __device__ __host__ constexpr unsigned int Get2dNoiseUint(int indexX, int indexY
 }
 
 // stochastic rounding built on top of Squirel Noise above (with seed updated per step via xorshift)
-__device__ __forceinline__ void stochastic_rounding(float in, __nv_bfloat16 *out, unsigned int seed) {
+__device__ __forceinline__ void stochastic_rounding(float in, __hip_bfloat16 *out, unsigned int seed) {
     // todo - is this stochastic rounding *too good*? can we cut any corners?
     // makes sure each thread gets a different random number
     unsigned int random = Get2dNoiseUint(threadIdx.x, blockIdx.x * blockDim.x + blockIdx.y, seed);
@@ -274,7 +275,7 @@ __device__ __forceinline__ void stochastic_rounding(float in, __nv_bfloat16 *out
     unsigned int float_bits = __float_as_uint(in);
     unsigned int rounded_bits = float_bits & 0x0000FFFF;
     float_bits = (rounded_bits > threshold) ? (float_bits | 0xFFFF) : (float_bits  & ~0xFFFF);
-    *out = __float2bfloat16_rn(__uint_as_float(float_bits));
+    *out = __float2bfloat16(__uint_as_float(float_bits));
 }
 __device__ __forceinline__ void stochastic_rounding(float in, half *out, unsigned int random) {
     *out = (float)in; // todo - implement this...

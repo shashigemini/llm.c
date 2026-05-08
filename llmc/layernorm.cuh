@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 LayerNorm CUDA kernel, and also Residual, because sometimes they are fused
 
@@ -38,7 +39,7 @@ __global__ void layernorm_forward_kernel3(floatX* __restrict__ out, float* __res
     sum = warpReduceSum(sum);
     float m = sum / C;
     if(lane_id == 0 && mean != nullptr) {
-        __stcs(mean + idx, m);
+        mean[idx] = m;
     }
 
     // rstd
@@ -50,7 +51,7 @@ __global__ void layernorm_forward_kernel3(floatX* __restrict__ out, float* __res
     sum = warpReduceSum(sum);
     float s = rsqrtf(sum / C + 1e-5f);
     if(lane_id == 0 && rstd != nullptr) {
-        __stcs(rstd + idx, s);
+        rstd[idx] = s;
     }
 
     // final normalization and scaling by weight/bias
@@ -59,8 +60,8 @@ __global__ void layernorm_forward_kernel3(floatX* __restrict__ out, float* __res
         // load and store using the .cs "streaming" hint to the compiler,
         // indicating that this data will not be reused soon, and can be streamed through the caches
         // this allows the threads to get more cache-hits for the (shared) weight and bias parameters
-        float n = s * ((float)__ldcs(x+c) - m);
-        __stcs(o+c, (floatX)(n * (float)weight[c] + (float)bias[c]));
+        float n = s * ((float)x[c] - m);
+        o[c] = (floatX)(n * (float)weight[c] + (float)bias[c]);
     }
 }
 
@@ -131,11 +132,11 @@ __global__ void layernorm_forward_kernel6(floatX* __restrict__ out, float* __res
     }
     // cache the mean and rstd for the backward pass later
     if(threadIdx.x == 0 && mean != nullptr) {
-        __stcs(mean + idx, m);
+        mean[idx] = m;
     }
     // store the rstd, no need to cache it
     if(threadIdx.x == 0 && rstd != nullptr) {
-        __stcs(rstd + idx, s);
+        rstd[idx] = s;
     }
 }
 
@@ -432,7 +433,7 @@ __global__ void __launch_bounds__(512, 2) // todo - any warnings on Turing with 
 // similar to `fused_residual_forward5`
 void layernorm_forward(floatX* out, float* mean, float* rstd,
                        floatX* inp, const floatX* weight, const floatX* bias,
-                       int B, int T, int C, cudaStream_t stream) {
+                       int B, int T, int C, hipStream_t stream) {
     NVTX_RANGE_FN();
     const int block_size = 256;
     int block_y = block_size / WARP_SIZE;
@@ -440,45 +441,45 @@ void layernorm_forward(floatX* out, float* mean, float* rstd,
     const int grid_size = CEIL_DIV(N, block_y);
     size_t smem = (2 + block_y) * C * sizeof(floatX);
 
-    // in order to use more than 48 KiB of smem, need to call cudaFuncSetAttribute
+    // in order to use more than 48 KiB of smem, need to call hipFuncSetAttribute
     // this may fail, in which case we fall back to the smem free implementation.
-    cudaCheck(cudaGetLastError());
-    auto status = cudaFuncSetAttribute(layernorm_forward_kernel6, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaCheck(cudaGetLastError());
-    if (status == cudaSuccess) {
+    cudaCheck(hipGetLastError());
+    auto status = hipFuncSetAttribute(reinterpret_cast<const void*>(layernorm_forward_kernel6), hipFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaCheck(hipGetLastError());
+    if (status == hipSuccess) {
         layernorm_forward_kernel6<<<grid_size, dim3(WARP_SIZE, block_y), smem, stream>>>(out, mean, rstd, inp, weight, bias, N, C);
     } else {
         // fall back to the version without shared memory
         const int grid_size_fb = CEIL_DIV(N * WARP_SIZE, block_size);
         layernorm_forward_kernel3<<<grid_size_fb, block_size, 0, stream>>>(out, mean, rstd, inp, weight, bias, N, C);
     }
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
-void residual_forward(floatX* out, const floatX* inp1, const floatX* inp2, int N, cudaStream_t stream) {
+void residual_forward(floatX* out, const floatX* inp1, const floatX* inp2, int N, hipStream_t stream) {
     NVTX_RANGE_FN();
     const int block_size = 256;
     assert(N % (block_size * x128::size) == 0);
     const int grid_size = CEIL_DIV(N, block_size * x128::size);
     residual_forward_kernel<<<grid_size, block_size, 0, stream>>>(out, inp1, inp2);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void fused_residual_forward5(floatX* residual, floatX* normed, float* mean, float* rstd,
                              const floatX* inp1, const floatX* inp2,
                              const floatX* weight, const floatX* bias,
-                             int N, int C, cudaStream_t stream) {
+                             int N, int C, hipStream_t stream) {
     const int block_size = 256;
     int block_y = block_size / WARP_SIZE;
     const int grid_size = CEIL_DIV(N, block_y);
     size_t smem = (2 + block_y) * C * sizeof(floatX);
 
-    // in order to use more than 48 KiB of smem, need to call cudaFuncSetAttribute
+    // in order to use more than 48 KiB of smem, need to call hipFuncSetAttribute
     // this may fail, in which case we fall back to the smem free implementation.
-    cudaCheck(cudaGetLastError());
-    auto status = cudaFuncSetAttribute(fused_residual_forward_kernel5, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaCheck(cudaGetLastError());
-    if(status == cudaSuccess) {
+    cudaCheck(hipGetLastError());
+    auto status = hipFuncSetAttribute(reinterpret_cast<const void*>(fused_residual_forward_kernel5), hipFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaCheck(hipGetLastError());
+    if(status == hipSuccess) {
         fused_residual_forward_kernel5<<<grid_size, dim3(WARP_SIZE, block_y), smem, stream>>>(residual, normed,
                                                                                               mean, rstd, inp1, inp2,
                                                                                               weight, bias, N, C);
@@ -486,12 +487,12 @@ void fused_residual_forward5(floatX* residual, floatX* normed, float* mean, floa
         residual_forward(residual, inp1, inp2, N*C, stream);
         layernorm_forward(normed, mean, rstd, residual, weight, bias, N, 1, C, stream);
     }
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void layernorm_backward(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
-                        int B, int T, int C, cudaStream_t stream) {
+                        int B, int T, int C, hipStream_t stream) {
     NVTX_RANGE_FN();
     const int block_size = 512;
     const int blocks_per_sm = 2; // supported on every architecture and less cache thrashing than 3
@@ -499,7 +500,7 @@ void layernorm_backward(floatX* dinp, floatX* dweight, floatX* dbias, float* scr
     size_t rounded_C = CEIL_DIV(C, (32 * x128::size)) * (32 * x128::size);
     size_t shared_mem_size = (2 * rounded_C + 2 * (block_size - 32) * f128::size) * sizeof(float);
 
-    cudaCheck(cudaMemsetAsync(scratch, 0, 1 * sizeof(float), stream)); // only need to reset the flag to 0
+    cudaCheck(hipMemsetAsync(scratch, 0, 1 * sizeof(float), stream)); // only need to reset the flag to 0
     layernorm_backward_kernel10<<<grid_size, block_size, shared_mem_size, stream>>>(dinp, dweight, dbias, scratch, dout, inp, weight, mean, rstd, B, T, C);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }

@@ -1,30 +1,17 @@
+#include "hip/hip_runtime.h"
 #ifndef MFU_H
 #define MFU_H
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if __has_include(<nvml.h>)
-#define USE_NVML 1
-#include <nvml.h>
-#else
+// NVML not available on ROCm — stubbed out
 #define USE_NVML 0
-#endif
 
 // tied to enum PrecisionMode, in a future refactor make them the same
 #define MFUH_PRECISION_FP32 0
 #define MFUH_PRECISION_FP16 1
 #define MFUH_PRECISION_BF16 2
-
-#if USE_NVML
-inline void nvml_check(nvmlReturn_t status, const char *file, int line) {
-    if (status != NVML_SUCCESS) {
-        printf("[NVML ERROR] at file %s:%d:\n%s\n", file, line, nvmlErrorString(status));
-        exit(EXIT_FAILURE);
-    }
-};
-#define nvmlCheck(err) (nvml_check(err, __FILE__, __LINE__))
-#endif
 
 
 typedef struct {

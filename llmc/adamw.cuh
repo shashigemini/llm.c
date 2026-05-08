@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 AdamW kernel
 */
@@ -74,7 +75,7 @@ __global__ void init_from_master_kernel(Tp* params_memory, float* master_params_
 template <typename Tp, typename Tg>
 void adamw_update(Tp* params_memory, float* master_params_memory, Tg* grads_memory, float* m_memory, float* v_memory, size_t num_parameters,
                   ptrdiff_t w_stride, ptrdiff_t g_stride, ptrdiff_t s_stride,  int num_slices, float learning_rate, float beta1, float beta2, int t, float eps, float weight_decay,
-                  float grad_scale, unsigned int seed, cudaStream_t stream) {
+                  float grad_scale, unsigned int seed, hipStream_t stream) {
     // AdamW update
     int block_size = 512;
     int num_blocks = CEIL_DIV(num_parameters, block_size);
@@ -84,15 +85,15 @@ void adamw_update(Tp* params_memory, float* master_params_memory, Tg* grads_memo
                                                          m_memory, v_memory, num_parameters, w_stride, g_stride, s_stride,
                                                          learning_rate, beta1, beta2, beta1_correction, beta2_correction, eps, weight_decay,
                                                          grad_scale, seed);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 template <typename Tp>
 void init_from_master(Tp* params_memory, float* master_params_memory, size_t num_parameters,
-                        ptrdiff_t w_stride, ptrdiff_t s_stride, int num_slices, unsigned int seed, cudaStream_t stream) {
+                        ptrdiff_t w_stride, ptrdiff_t s_stride, int num_slices, unsigned int seed, hipStream_t stream) {
     int block_size = 512; // must match block size of adamw_update so that RNG also matches
     int num_blocks = CEIL_DIV(num_parameters, block_size);
     init_from_master_kernel<<<dim3(num_blocks, num_slices), block_size, 0, stream>>>
                              (params_memory, master_params_memory, num_parameters, w_stride, s_stride, seed);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }

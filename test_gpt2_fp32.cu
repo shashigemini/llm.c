@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #define TESTING
 #include "train_gpt2_fp32.cu"
 
@@ -28,21 +29,21 @@ int main(int argc, char *argv[]) {
 
     // set up the device
     int deviceIdx = 0;
-    cudaCheck(cudaSetDevice(deviceIdx));
-    cudaDeviceProp deviceProp;
-    cudaGetDeviceProperties(&deviceProp, deviceIdx);
+    cudaCheck(hipSetDevice(deviceIdx));
+    hipDeviceProp_t deviceProp;
+    hipGetDeviceProperties(&deviceProp, deviceIdx);
     printf("[System]\n");
     printf("Device %d: %s\n", deviceIdx, deviceProp.name);
 
     // setup cuBLAS and cuBLASLt
-    cublasCheck(cublasCreate(&cublas_handle));
+    cublasCheck(hipblasCreate(&cublas_handle));
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
     int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
     enable_tf32 = 0; // NOTE: disable TF32 for testing!!!
     printf("enable_tf32: %d\n", enable_tf32);
-    cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
-    cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
+    cublas_compute_type = enable_tf32 ? HIPBLAS_COMPUTE_32F_FAST_TF32 : HIPBLAS_COMPUTE_32F;
+    hipblasMath_t cublas_math_mode = enable_tf32 ? HIPBLAS_TF32_TENSOR_OP_MATH : HIPBLAS_DEFAULT_MATH;
+    cublasCheck(hipblasSetMathMode(cublas_handle, cublas_math_mode));
 
     // build the GPT-2 model from a checkpoint
     GPT2 model;
@@ -98,7 +99,7 @@ int main(int argc, char *argv[]) {
     // at this point, target should be equal to expected_logits, let's compare
     // copy logits to CPU so we can compare them
     float* logits_cpu = (float*)mallocCheck(B * T * Vp * sizeof(float));
-    cudaCheck(cudaMemcpy(logits_cpu, model.acts.output, B * T * Vp * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaCheck(hipMemcpy(logits_cpu, model.acts.output, B * T * Vp * sizeof(float), hipMemcpyDeviceToHost));
 
     // compare the output logits from the forward pass
     // also careful that we don't access and compare the padded columns of logits
@@ -149,22 +150,22 @@ int main(int argc, char *argv[]) {
             }
 
             // and now compare the gradients on the parameters
-            // cudaMemcpy(calculated_grads.lnfw, model.grads.lnfw, C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.lnfb, model.grads.lnfb, C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.fcprojw, model.grads.fcprojw, L * C * 4*C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.fcprojb, model.grads.fcprojb, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.fcw, model.grads.fcw, L * 4*C * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.fcb, model.grads.fcb, L * 4*C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.ln2w, model.grads.ln2w, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.ln2b, model.grads.ln2b, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.attprojw, model.grads.attprojw, L * C * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.attprojb, model.grads.attprojb, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.qkvw, model.grads.qkvw, L * 3*C * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.qkvb, model.grads.qkvb, L * 3*C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.ln1w, model.grads.ln1w, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.ln1b, model.grads.ln1b, L * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.wte, model.grads.wte, V * C * sizeof(float), cudaMemcpyDeviceToHost);
-            // cudaMemcpy(calculated_grads.wpe, model.grads.wpe, maxT * C * sizeof(float), cudaMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.lnfw, model.grads.lnfw, C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.lnfb, model.grads.lnfb, C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.fcprojw, model.grads.fcprojw, L * C * 4*C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.fcprojb, model.grads.fcprojb, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.fcw, model.grads.fcw, L * 4*C * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.fcb, model.grads.fcb, L * 4*C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.ln2w, model.grads.ln2w, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.ln2b, model.grads.ln2b, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.attprojw, model.grads.attprojw, L * C * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.attprojb, model.grads.attprojb, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.qkvw, model.grads.qkvw, L * 3*C * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.qkvb, model.grads.qkvb, L * 3*C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.ln1w, model.grads.ln1w, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.ln1b, model.grads.ln1b, L * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.wte, model.grads.wte, V * C * sizeof(float), hipMemcpyDeviceToHost);
+            // hipMemcpy(calculated_grads.wpe, model.grads.wpe, maxT * C * sizeof(float), hipMemcpyDeviceToHost);
             // check_tensor(calculated_grads.lnfb, expected_grads.lnfb, C, "lnfb");
             // check_tensor(calculated_grads.lnfw, expected_grads.lnfw, C, "lnfw");
             // check_tensor(calculated_grads.fcprojw, expected_grads.fcprojw, L * C * 4*C, "fcprojw");
@@ -183,7 +184,7 @@ int main(int argc, char *argv[]) {
             // check_tensor(calculated_grads.wpe, expected_grads.wpe, maxT * C, "wpe");
 
             // compare the gradients ona the parameters all at once
-            cudaMemcpy(calculated_grads_memory, model.grads_memory, model.num_parameters * sizeof(float), cudaMemcpyDeviceToHost);
+            hipMemcpy(calculated_grads_memory, model.grads_memory, model.num_parameters * sizeof(float), hipMemcpyDeviceToHost);
             check_tensor(calculated_grads_memory, expected_grads_memory, model.num_parameters, "grads");
         }
 
@@ -229,7 +230,7 @@ int main(int argc, char *argv[]) {
     free(expected_grads_memory);
     free(calculated_grads_memory);
     gpt2_free(&model);
-    cublasCheck(cublasDestroy(cublas_handle));
+    cublasCheck(hipblasDestroy(cublas_handle));
 
     return 0;
 }

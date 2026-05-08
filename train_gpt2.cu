@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 GPT-2 Transformer Neural Net training loop. See README.md for usage.
 */
@@ -73,14 +74,14 @@ GPT-2 Transformer Neural Net training loop. See README.md for usage.
 // ----------------------------------------------------------------------------
 // Helper for debugging CUDA timeouts and sticky errors
 void syncCheck_(int line, int rank, const char* label = nullptr, int layer = -1) {
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
+    hipError_t err = hipDeviceSynchronize();
+    if (err != hipSuccess) {
         if (layer != -1) {
             fprintf(stderr, "[RANK %d][LAYER %d][%s] CUDA error during synchronization at line %d: %s\n", 
-                    rank, layer, label ? label : "sync", line, cudaGetErrorString(err));
+                    rank, layer, label ? label : "sync", line, hipGetErrorString(err));
         } else {
             fprintf(stderr, "[RANK %d][%s] CUDA error during synchronization at line %d: %s\n", 
-                    rank, label ? label : "sync", line, cudaGetErrorString(err));
+                    rank, label ? label : "sync", line, hipGetErrorString(err));
         }
         exit(EXIT_FAILURE);
     }
@@ -94,8 +95,8 @@ char filename_buffer[512];
 
 // ----------------------------------------------------------------------------
 // global vars containing information about the GPU this process is running on
-cudaDeviceProp deviceProp; // fills in common_start()
-cudaStream_t main_stream;
+hipDeviceProp_t deviceProp; // fills in common_start()
+hipStream_t main_stream;
 // buffer size to use for device <-> disk io
 constexpr const size_t IO_BUF_SIZE = 32 * 1024 * 1024;
 
@@ -170,7 +171,7 @@ void* malloc_and_point_parameters(ParameterTensors* params, size_t* param_elemen
     }
     // malloc all parameters all at once on the device
     void* params_memory;
-    cudaCheck(cudaMalloc((void**)&params_memory, num_parameters_bytes));
+    cudaCheck(hipMalloc((void**)&params_memory, num_parameters_bytes));
     // assign all the tensors their place in the array
     floatX** ptrs[] = {
         &params->wte, &params->wpe, &params->ln1w, &params->ln1b, &params->qkvw, &params->qkvb,
@@ -280,12 +281,12 @@ void* malloc_and_point_activations(TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS]
     printf0("allocating %d MiB for activations\n", (int)round(bytes / (1024 * 1024)));
 
     void* acts_memory;
-    cudaCheck(cudaMalloc((void**)&acts_memory, bytes));
+    cudaCheck(hipMalloc((void**)&acts_memory, bytes));
 
-    // cudaMalloc does not guarantee initial memory values so we memset the allocation here
+    // hipMalloc does not guarantee initial memory values so we memset the allocation here
     // this matters because e.g. non-cuDNN attention assumes the attention buffer is zeroed
     // todo - up to ~100ms on slow GPUs, could theoretically be more selective, but this is safer
-    cudaCheck(cudaMemset(acts_memory, 0, bytes));
+    cudaCheck(hipMemset(acts_memory, 0, bytes));
 
     char* acts_memory_iterator = (char*)acts_memory;
     for (size_t i = 0; i < NUM_ACTIVATION_TENSORS; i++) {
@@ -327,7 +328,7 @@ typedef struct {
     int* targets; // the target tokens for the current forward pass
     float mean_loss; // after the last backward micro-batch, will be populated with mean loss across all GPUs and micro-steps
     float* accumulated_mean_loss; // GPU buffer used to accumulate loss across micro-steps
-    float* cpu_losses; // CPU buffer to copy the losses to, allocated with cudaMallocHost
+    float* cpu_losses; // CPU buffer to copy the losses to, allocated with hipHostMalloc
     unsigned long long rng_state; // the RNG state for seeding stochastic rounding etc.
     unsigned long long rng_state_last_update; // RNG before last gpt2_update() to re-round identically from master weights
     int use_master_weights; // keep master weights copy in float for optim update? 0|1
@@ -395,10 +396,10 @@ void gpt2_allocate_state(GPT2 *model, int B, int T) {
     fill_in_activation_sizes(&model->acts, model->acts_specs, B, T, model->config, model->recompute);
     model->acts_memory = malloc_and_point_activations(model->acts_specs);
     // also create memory for caching inputs and targets
-    cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
-    cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
-    cudaCheck(cudaMalloc(((void**)&model->accumulated_mean_loss), sizeof(float)));
-    cudaCheck(cudaMallocHost((void**)&model->cpu_losses, B * T * sizeof(float)));
+    cudaCheck(hipMalloc((void**)&model->inputs, B * T * sizeof(int)));
+    cudaCheck(hipMalloc((void**)&model->targets, B * T * sizeof(int)));
+    cudaCheck(hipMalloc(((void**)&model->accumulated_mean_loss), sizeof(float)));
+    cudaCheck(hipHostMalloc((void**)&model->cpu_losses, B * T * sizeof(float)));
 
     // initialise cpu scratch buffers for encoder backward
     size_t num_c_groups = CEIL_DIV(model->config.channels, (WARP_SIZE * x128::size));
@@ -406,7 +407,7 @@ void gpt2_allocate_state(GPT2 *model, int B, int T) {
     model->workload_indices = (int*)mallocCheck(sizeof(int) * model->batch_size * model->seq_len * num_c_groups);
     model->bucket_info = (int4*)mallocCheck(sizeof(int4) * model->batch_size * model->seq_len * num_c_groups);
 
-    // cudaMallocConditionallyManaged can fall back to cudaMallocManaged if not enough memory on device
+    // cudaMallocConditionallyManaged can fall back to hipMallocManaged if not enough memory on device
     // and returns a status code of 1 if it had to fall back, in that case we want to print warning.
     int memory_status = 0;
 
@@ -429,12 +430,12 @@ void gpt2_allocate_state(GPT2 *model, int B, int T) {
     // report on mixed memory allocation status (re-using our float reduce function, bit awk ok)
     int reduced_memory_status = (int) multi_gpu_cpu_float_sum((float)memory_status, &multi_gpu_config);
     if (reduced_memory_status >= 1) {
-        printf0("WARNING: Fell back to cudaMallocManaged when initializing m,v,master_weights on %d GPUs\n", reduced_memory_status);
+        printf0("WARNING: Fell back to hipMallocManaged when initializing m,v,master_weights on %d GPUs\n", reduced_memory_status);
         printf0("         Prevents an OOM, but code may run much slower due to device <-> host memory movement\n");
     }
     // report on device memory usage
     size_t free, total;
-    cudaCheck(cudaMemGetInfo(&free, &total));
+    cudaCheck(hipMemGetInfo(&free, &total));
     printf0("device memory usage: %zd MiB / %zd MiB\n", (total-free) / 1024 / 1024, total / 1024 / 1024);
     // give an estimate of the maximum batch size
     size_t bytes_per_sequence = 0;
@@ -531,7 +532,7 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path, bool w
     fcloseCheck(model_file);
 
     // only return from this function once we are certain the params are ready on the GPU
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
 }
 
 void gpt2_set_hyperparameters(GPT2Config* config, const char* depth_str) {
@@ -655,7 +656,7 @@ void gpt_build_from_descriptor(GPT2 *model, const char* descriptor) {
     }
 
     // copy them to GPU
-    cudaCheck(cudaMemcpy(model->params_memory, params_memory_cpu, model->num_parameters_bytes, cudaMemcpyHostToDevice));
+    cudaCheck(hipMemcpy(model->params_memory, params_memory_cpu, model->num_parameters_bytes, hipMemcpyHostToDevice));
     free(params_memory_cpu);
 }
 
@@ -687,7 +688,7 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
     }
 
     // copy inputs/targets to the model
-    cudaCheck(cudaMemcpy(model->inputs, inputs, B * T * sizeof(int), cudaMemcpyHostToDevice));
+    cudaCheck(hipMemcpy(model->inputs, inputs, B * T * sizeof(int), hipMemcpyHostToDevice));
     // validate inputs, all indices must be in the range [0, V)
     // we can do this while the copies are already underway
     tokenCheck(inputs, B*T, V);
@@ -740,7 +741,7 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
         #else
         floatX* l_att = acts.att + l * B * NH * T * T;
         if (T != model->seq_len) { // unused parts of attention buffer must be zeroed (T-dependent)
-            cudaCheck(cudaMemset(l_att, 0, B * NH * T * T * sizeof(floatX)));
+            cudaCheck(hipMemset(l_att, 0, B * NH * T * T * sizeof(floatX)));
         }
         // these are only needed as scratchpads for the forward pass, but
         // need not be stored for backward
@@ -769,7 +770,7 @@ void gpt2_forward(GPT2 *model, const int* inputs, size_t B, size_t T) {
     }
 
     matmul_forward_cublaslt(acts.output, acts.lnf, params.wte, NULL, B, T, C, Vp, main_stream);
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
 }
 
 
@@ -790,16 +791,16 @@ float gpt2_validate(GPT2 *model, const int* inputs, const int* targets, size_t B
     // fused classifier: does the forward pass and first part of the backward pass
     const float dloss = 1.0f / (B * T); // results in the uniform average loss over all elements
     // note: we don't need to generate dlogits here
-    cudaCheck(cudaMemset(acts.losses, 0, B*T*sizeof(float)));
-    cudaCheck(cudaMemcpy(model->targets, targets, B * T * sizeof(int), cudaMemcpyHostToDevice));
+    cudaCheck(hipMemset(acts.losses, 0, B*T*sizeof(float)));
+    cudaCheck(hipMemcpy(model->targets, targets, B * T * sizeof(int), hipMemcpyHostToDevice));
     tokenCheck(targets, B*T, V); // while the memcpy is underway, validate the targets
     fused_classifier(acts.output, acts.losses, dloss, model->targets, B, T, V, Vp, False, main_stream);
-    cudaCheck(cudaMemcpy(model->cpu_losses, acts.losses, B * T * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaCheck(hipMemcpy(model->cpu_losses, acts.losses, B * T * sizeof(float), hipMemcpyDeviceToHost));
     for (int i = 0; i < B*T; i++) {
         mean_loss += model->cpu_losses[i];
     }
     mean_loss /= B*T;
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
     return mean_loss;
 }
 
@@ -815,8 +816,8 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         // there are currently two state vars during the gradient accumulation inner loop:
         // 1) the losses accumulate += into acts.losses, reset here
         // 2) the gradients accumulate += into grads_memory, reset here
-        cudaCheck(cudaMemsetAsync(model->acts.losses, 0, model->batch_size * model->seq_len * sizeof(float), main_stream));
-        cudaCheck(cudaMemsetAsync(model->grads_memory, 0, model->num_parameters * sizeof(floatX), main_stream));
+        cudaCheck(hipMemsetAsync(model->acts.losses, 0, model->batch_size * model->seq_len * sizeof(float), main_stream));
+        cudaCheck(hipMemsetAsync(model->grads_memory, 0, model->num_parameters * sizeof(floatX), main_stream));
     }
 
     // convenience shortcuts, size_t instead of int so that pointer arithmetics don't overflow
@@ -835,7 +836,7 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
     // accumulate the losses inside acts.losses, and kick off the backward pass inside the fused classifier
     NvtxRange classifier_and_loss_range("classifier_and_loss");
     const float dloss = 1.0f / (float)(B * T * grad_accum_steps); // results in the uniform average loss over all elements
-    cudaCheck(cudaMemcpy(model->targets, targets, B * T * sizeof(int), cudaMemcpyHostToDevice));
+    cudaCheck(hipMemcpy(model->targets, targets, B * T * sizeof(int), hipMemcpyHostToDevice));
     tokenCheck(targets, B*T, V);
     fused_classifier(acts.output, acts.losses, dloss, model->targets, B, T, V, Vp, True, main_stream);
 
@@ -843,7 +844,7 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
 
     // reset residual stream gradients (put here to work with gradient accumulation)
     floatX* dresidual = (floatX*)model->acts.scratch_btc; // the main buffer holding the gradient in the backward pass
-    cudaCheck(cudaMemset(dresidual, 0, B * T * C * sizeof(floatX)));
+    cudaCheck(hipMemset(dresidual, 0, B * T * C * sizeof(floatX)));
 
     // re-use the output buffer of the forward pass as a scratchpad during backward pass
     float*  scratchF = (float*)acts.output;
@@ -984,14 +985,14 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         ncclCheck(ncclAllReduce(model->accumulated_mean_loss, model->accumulated_mean_loss, sizeof(float), ncclFloat, ncclAvg, multi_gpu_config.nccl_comm, main_stream));
         syncCheck(multi_gpu_config.process_rank);
         #endif
-        cudaCheck(cudaMemcpyAsync(&model->mean_loss, model->accumulated_mean_loss, sizeof(float), cudaMemcpyDeviceToHost, main_stream));
+        cudaCheck(hipMemcpyAsync(&model->mean_loss, model->accumulated_mean_loss, sizeof(float), hipMemcpyDeviceToHost, main_stream));
         // reduce the gradients for non-transformer block parameters
         floatX* const pointers[] = {grads.wte, grads.wpe, grads.lnfw, grads.lnfb};
         const size_t nelem[] = {Vp * C, T * C, C, C};
         multi_gpu_async_reduce_gradient(pointers, nelem, &multi_gpu_config, main_stream);
     }
 
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
     if(last_step) {
         model->mean_loss /= B*T*grad_accum_steps;
     } else {
@@ -1054,7 +1055,7 @@ float gpt2_calculate_grad_norm(GPT2 *model, MultiGpuConfig* multi_gpu_config) {
         global_norm_squared(grad_norm_squared, grads_memory, model->num_parameters, 0, 1, max_num_block_sums, true, main_stream);
         global_sum_deterministic(grad_norm_squared, grad_norm_squared, max_num_block_sums, main_stream);
     }
-    cudaCheck(cudaMemcpy(&grad_norm_squared_cpu, grad_norm_squared, sizeof(float), cudaMemcpyDeviceToHost));
+    cudaCheck(hipMemcpy(&grad_norm_squared_cpu, grad_norm_squared, sizeof(float), hipMemcpyDeviceToHost));
     float grad_norm_cpu = sqrtf(grad_norm_squared_cpu);
     return grad_norm_cpu;
 }
@@ -1077,8 +1078,8 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
     if(init_state) {
         model->init_state = false;
         NvtxRange rng("InitOpt");
-        cudaCheck(cudaMemset(model->m_memory, 0, multi_gpu_config->shard_num_parameters * sizeof(float)));
-        cudaCheck(cudaMemset(model->v_memory, 0, multi_gpu_config->shard_num_parameters * sizeof(float)));
+        cudaCheck(hipMemset(model->m_memory, 0, multi_gpu_config->shard_num_parameters * sizeof(float)));
+        cudaCheck(hipMemset(model->v_memory, 0, multi_gpu_config->shard_num_parameters * sizeof(float)));
     }
 
     // save RNG state at this point so we can round from master weights identically when restoring from a checkpoint
@@ -1117,7 +1118,7 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
             size_t grid_size = CEIL_DIV(shard.size, 512);
             copy_and_cast_kernel<<<dim3(grid_size, num_layers), 512, 0, main_stream>>>(master_ptr, param_ptr, shard.size,
                                                                      shard.size, tensor.size);
-            cudaCheck(cudaGetLastError());
+            cudaCheck(hipGetLastError());
         }
 
         if (init_from_master_only) {
@@ -1147,7 +1148,7 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
         }
     }
 
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
 }
 
 float gpt2_estimate_mfu(GPT2 *model, int num_tokens, float dt) {
@@ -1189,7 +1190,7 @@ void gpt2_free(GPT2 *model) {
     cudaFreeCheck(&model->inputs);
     cudaFreeCheck(&model->targets);
     cudaFreeCheck(&model->accumulated_mean_loss);
-    cudaCheck(cudaFreeHost(model->cpu_losses));
+    cudaCheck(hipHostFree(model->cpu_losses));
     free(model->workload_indices);
     free(model->bucket_info);
 }
@@ -1200,23 +1201,23 @@ void gpt2_free(GPT2 *model) {
 void common_start(bool override_enable_tf32 = true, bool print_device_info = true) {
 
     // get CUDA device infos
-    cudaCheck(cudaGetDeviceProperties(&deviceProp, multi_gpu_config.local_device_idx));
+    cudaCheck(hipGetDeviceProperties(&deviceProp, multi_gpu_config.local_device_idx));
     if (print_device_info) {
         printf("[System]\n");
         printf("Device %d: %s\n", multi_gpu_config.local_device_idx, deviceProp.name);
     }
 
     // set up the cuda streams. atm everything is on the single main stream
-    cudaCheck(cudaStreamCreate(&main_stream));
-    nvtxNameCudaStreamA(main_stream, "main stream");
+    cudaCheck(hipStreamCreate(&main_stream));
+    // nvtxNameCudaStreamA has no roctx equivalent \u2014 removed
 
     // set up cuBLAS and cuBLASLt
-    cublasCheck(cublasLtCreate(&cublaslt_handle));
-    cudaCheck(cudaMalloc(&cublaslt_workspace, cublaslt_workspace_size));
+    cublasCheck(hipblasLtCreate(&cublaslt_handle));
+    cudaCheck(hipMalloc(&cublaslt_workspace, cublaslt_workspace_size));
 
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
     bool enable_tf32 = PRECISION_MODE == PRECISION_FP32 && deviceProp.major >= 8 && override_enable_tf32;
-    cublas_compute = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+    cublas_compute = enable_tf32 ? HIPBLAS_COMPUTE_32F_FAST_TF32 : HIPBLAS_COMPUTE_32F;
 
     #ifdef ENABLE_CUDNN
     create_cudnn();
@@ -1224,9 +1225,9 @@ void common_start(bool override_enable_tf32 = true, bool print_device_info = tru
 }
 
 void common_free(GPT2 &model) {
-    cudaCheck(cudaStreamDestroy(main_stream));
-    cudaCheck(cudaFree(cublaslt_workspace));
-    cublasCheck(cublasLtDestroy(cublaslt_handle));
+    cudaCheck(hipStreamDestroy(main_stream));
+    cudaCheck(hipFree(cublaslt_workspace));
+    cublasCheck(hipblasLtDestroy(cublaslt_handle));
     #ifdef ENABLE_CUDNN
     destroy_cudnn();
     #endif
@@ -1579,7 +1580,7 @@ int main(int argc, char *argv[]) {
     printf0("| recompute             | %-50d |\n", recompute);
     printf0("+-----------------------+----------------------------------------------------+\n");
     const char* precision_str = (PRECISION_MODE == PRECISION_FP32)
-                              ? (cublas_compute == CUBLAS_COMPUTE_32F_FAST_TF32 ? "TF32" : "FP32")
+                              ? (cublas_compute == HIPBLAS_COMPUTE_32F_FAST_TF32 ? "TF32" : "FP32")
                               : (PRECISION_MODE == PRECISION_FP16 ? "FP16" : "BF16");
     printf0("| device                | %-50s |\n", deviceProp.name);
     printf0("| peak TFlops           | %-50.1f |\n", get_flops_promised(deviceProp.name, PRECISION_MODE));
@@ -1738,10 +1739,10 @@ int main(int argc, char *argv[]) {
     assert(T <= model.config.max_seq_len);
 
     // train
-    cudaEvent_t start, end;
-    cudaCheck(cudaEventCreate(&start));
-    cudaCheck(cudaEventCreate(&end));
-    cudaCheck(cudaProfilerStart());
+    hipEvent_t start, end;
+    cudaCheck(hipEventCreate(&start));
+    cudaCheck(hipEventCreate(&end));
+    roctxRangePush("training_loop"); // roctx replaces hipProfilerStart
     double total_sum_iteration_time_s = 0.0;
     float ema_tokens_per_second = 0.0f;
     for (; step <= train_num_batches; step++) {
@@ -1919,7 +1920,7 @@ int main(int argc, char *argv[]) {
                 // get the V-dimensional vector probs[0, t-1, :]
                 floatX* logits = model.acts.output + (t - 1) * model.config.padded_vocab_size;
                 // move probs back to CPU and sample (note we only move the first vocab_size logits, ignoring the padding)
-                cudaCheck(cudaMemcpy(cpu_logits_raw, logits, model.config.vocab_size * sizeof(floatX), cudaMemcpyDeviceToHost));
+                cudaCheck(hipMemcpy(cpu_logits_raw, logits, model.config.vocab_size * sizeof(floatX), hipMemcpyDeviceToHost));
                 // convert to FP32 into cpu_logits (this does nothing useful if floatX == float)
                 for (int i = 0; i < model.config.vocab_size; i++) {
                     cpu_logits[i] = (float)cpu_logits_raw[i];
@@ -1970,7 +1971,7 @@ int main(int argc, char *argv[]) {
             dataloader_reset(&train_loader);
         }
         // do one training step, doing forward/backward/update on total_batch_size tokens
-        cudaCheck(cudaEventRecord(start));
+        cudaCheck(hipEventRecord(start));
         // gradient and loss accumulation loop over micro-batches
         for (int micro_step = 0; micro_step < grad_accum_steps; micro_step++) {
             // fetch the next data batch
@@ -1997,14 +1998,14 @@ int main(int argc, char *argv[]) {
             float grad_scale = (grad_norm > grad_clip) ? grad_clip / grad_norm : 1.0f;
             gpt2_update(&model, step_learning_rate, 0.9f, 0.95f, 1e-8f, weight_decay, grad_scale, step+1, &multi_gpu_config);
         }
-        cudaCheck(cudaEventRecord(end));
-        cudaCheck(cudaEventSynchronize(end)); // wait for the end event to finish to get correct timings
+        cudaCheck(hipEventRecord(end));
+        cudaCheck(hipEventSynchronize(end)); // wait for the end event to finish to get correct timings
         // --------------- TRAINING SECTION END -------------------
         // everything that follows now is just diagnostics, prints, logging, etc.
 
         // todo - move or double-buffer all of this timing logic to avoid idling the GPU at this point!
         float time_elapsed_ms;
-        cudaCheck(cudaEventElapsedTime(&time_elapsed_ms, start, end));
+        cudaCheck(hipEventElapsedTime(&time_elapsed_ms, start, end));
         size_t tokens_processed = (size_t)multi_gpu_config.num_processes * B * T * grad_accum_steps;
         float tokens_per_second = tokens_processed / time_elapsed_ms * 1000.0f;
         float bias_corrected_ema_tokens_per_second = tokens_per_second; // by default set to non-ema version
@@ -2027,14 +2028,14 @@ int main(int argc, char *argv[]) {
         logger_log_train(&logger, step, model.mean_loss, step_learning_rate, grad_norm);
 
         // disable the profiler after 3 steps of optimization
-        if (step == 3) { cudaProfilerStop(); }
+        if (step == 3) { roctxRangePop(); } // roctx replaces hipProfilerStop
     }
     // add a total average, for optimizations that are only mild improvements (excluding 1st batch as warmup)
     printf0("total average iteration time: %f ms\n", total_sum_iteration_time_s / (train_num_batches-1) * 1000);
 
     // free and destroy everything
-    cudaCheck(cudaEventDestroy(end));
-    cudaCheck(cudaEventDestroy(start));
+    cudaCheck(hipEventDestroy(end));
+    cudaCheck(hipEventDestroy(start));
     if (run_hellaswag) { evalloader_free(&eval_loader); }
     dataloader_free(&train_loader);
     dataloader_free(&val_loader);

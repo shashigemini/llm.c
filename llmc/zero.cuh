@@ -5,14 +5,14 @@ Utilities for ZeRO sharding
 #ifndef LLMC_ZERO_CUH
 #define LLMC_ZERO_CUH
 
-#include <cuda_runtime_api.h>
+#include <hip/hip_runtime_api.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stddef.h>
 
 #ifdef MULTI_GPU
-#include <nccl.h>
+#include <rccl/rccl.h>
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
@@ -72,8 +72,8 @@ typedef struct {
     size_t shard_num_parameters;
 #ifdef MULTI_GPU
     ncclComm_t nccl_comm;       // NCCL communication primitive, used for collective multi-GPU work.
-    cudaStream_t nccl_stream;   // CUDA Stream to perform NCCL operations.
-    cudaEvent_t compute_nccl_sync; // Event used to synchronize NCCL with the compute
+    hipStream_t nccl_stream;   // CUDA Stream to perform NCCL operations.
+    hipEvent_t compute_nccl_sync; // Event used to synchronize NCCL with the compute
     float* unified_buffer;
 #endif
 } MultiGpuConfig;
@@ -445,18 +445,17 @@ MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gp
             exit(EXIT_FAILURE);
         }
     }
-    cudaCheck(cudaSetDevice(result.local_device_idx));
+    cudaCheck(hipSetDevice(result.local_device_idx));
     ncclCheck(ncclCommInitRank(&result.nccl_comm, result.num_processes, nccl_id, result.process_rank));
-    cudaCheck(cudaStreamCreate(&result.nccl_stream));
+    cudaCheck(hipStreamCreate(&result.nccl_stream));
     // event without timing for maximum performance
-    cudaCheck(cudaEventCreate(&result.compute_nccl_sync, cudaEventDisableTiming));
-    nvtxNameCudaStreamA(result.nccl_stream, "nccl stream");
-    nvtxNameCudaEventA(result.compute_nccl_sync, "nccl compute sync");
-    cudaCheck(cudaMallocManaged(&result.unified_buffer, sizeof(float)));
+    cudaCheck(hipEventCreateWithFlags(&result.compute_nccl_sync, hipEventDisableTiming));
+    // nvtxNameCudaStreamA/nvtxNameCudaEventA have no roctx equivalent — removed
+    cudaCheck(hipMallocManaged(&result.unified_buffer, sizeof(float)));
     return result;
 #else
     printf("Multi-GPU support is disabled. Using a single GPU.\n");
-    cudaCheck(cudaSetDevice(0));
+    cudaCheck(hipSetDevice(0));
     MultiGpuConfig result;
     result.process_rank = 0;
     result.num_processes = 1;
@@ -468,9 +467,9 @@ MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gp
 void multi_gpu_config_free(MultiGpuConfig* config) {
 #ifdef MULTI_GPU
     ncclCheck(ncclCommDestroy(config->nccl_comm));
-    cudaCheck(cudaStreamDestroy(config->nccl_stream));
-    cudaCheck(cudaEventDestroy(config->compute_nccl_sync));
-    cudaCheck(cudaFree(config->unified_buffer));
+    cudaCheck(hipStreamDestroy(config->nccl_stream));
+    cudaCheck(hipEventDestroy(config->compute_nccl_sync));
+    cudaCheck(hipFree(config->unified_buffer));
     #ifdef USE_MPI
     mpiCheck(MPI_Finalize());
     #endif
@@ -482,7 +481,7 @@ void multi_gpu_barrier(const MultiGpuConfig* config) {
     if (config->num_processes > 1) {
         ncclCheck(ncclAllReduce(config->unified_buffer, config->unified_buffer, sizeof(float), ncclFloat, ncclSum, config->nccl_comm, config->nccl_stream));
     }
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
 #endif
 }
 
@@ -513,7 +512,7 @@ ShardInfo multi_gpu_get_shard_offset(size_t elements, const MultiGpuConfig* conf
 template<int N>
 void multi_gpu_async_reduce_gradient(
         floatX* const (&pointers)[N], const size_t (&pointers_sizes)[N],
-        MultiGpuConfig* config, cudaStream_t compute_stream) {
+        MultiGpuConfig* config, hipStream_t compute_stream) {
     if (config->num_processes == 1) {
         return; // no multi-GPU, just exit.
     }
@@ -525,8 +524,8 @@ void multi_gpu_async_reduce_gradient(
     // have been submitted before this point have finished.
     // by using an event instead of cudaSyncStream, we avoid having to synchronize the host, and
     // can enqueue new work to the GPU right away.
-    cudaCheck(cudaEventRecord(config->compute_nccl_sync, compute_stream));
-    cudaCheck(cudaStreamWaitEvent(config->nccl_stream, config->compute_nccl_sync));
+    cudaCheck(hipEventRecord(config->compute_nccl_sync, compute_stream));
+    cudaCheck(hipStreamWaitEvent(config->nccl_stream, config->compute_nccl_sync));
     ncclCheck(ncclGroupStart()); // NCCL group: aggregate all pointers in a single NCCL GPU kernel.
     for (int i = 0; i < N; ++i) {
         if(config->zero_stage == 0) {
@@ -586,7 +585,7 @@ float multi_gpu_cpu_float_sum(float value, MultiGpuConfig* config) {
     float* unified_buffer = config->unified_buffer;
     *unified_buffer = value;
     ncclCheck(ncclAllReduce(unified_buffer, unified_buffer, sizeof(float), ncclFloat, ncclSum, config->nccl_comm, config->nccl_stream));
-    cudaCheck(cudaDeviceSynchronize());
+    cudaCheck(hipDeviceSynchronize());
     return *unified_buffer;
 #else
     return value;

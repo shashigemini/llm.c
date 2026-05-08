@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 #define TESTING
 #include "train_gpt2.cu"
 
@@ -174,7 +175,7 @@ int main(int argc, char *argv[]) {
     // copy logits to CPU so we can compare them
     floatX* logits_cpu_raw = (floatX*)mallocCheck(B * T * Vp * sizeof(floatX));
     float* logits_cpu = (float*)mallocCheck(B * T * Vp * sizeof(float));
-    cudaCheck(cudaMemcpy(logits_cpu_raw, model.acts.output, B * T * Vp * sizeof(floatX), cudaMemcpyDeviceToHost));
+    cudaCheck(hipMemcpy(logits_cpu_raw, model.acts.output, B * T * Vp * sizeof(floatX), hipMemcpyDeviceToHost));
     for (int i = 0; i < B * T * Vp; i++) {
         logits_cpu[i] = (float)logits_cpu_raw[i];
     }
@@ -227,7 +228,7 @@ int main(int argc, char *argv[]) {
             // error checking at step 0 for reference activations
 
             // move the (mixed precision) grads from GPU to CPU
-            cudaCheck(cudaMemcpy(grads_memory_cpu, model.grads_memory, model.num_parameters_bytes, cudaMemcpyDeviceToHost));
+            cudaCheck(hipMemcpy(grads_memory_cpu, model.grads_memory, model.num_parameters_bytes, hipMemcpyDeviceToHost));
 
             // convert all gradients to float on the CPU
             char* src_iterator = (char*)grads_memory_cpu; // can be lower precision, so we use char*

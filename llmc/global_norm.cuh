@@ -1,9 +1,10 @@
+#include "hip/hip_runtime.h"
 /*
 Global norm, used in gradient clipping
 */
 #include <assert.h>
 #include <stddef.h>
-#include <cuda_runtime_api.h>
+#include <hip/hip_runtime_api.h>
 // llmc internal imports
 #include "cuda_common.h"
 #include "cuda_utils.cuh"
@@ -66,7 +67,7 @@ int get_max_num_block_sums(int* num_slices_all, int numel) {
 }
 
 template<typename T>
-void global_norm_squared(float* out, const T* values, size_t count, ptrdiff_t stride, int num_slices, int max_num_block_sums, bool reset, cudaStream_t stream) {
+void global_norm_squared(float* out, const T* values, size_t count, ptrdiff_t stride, int num_slices, int max_num_block_sums, bool reset, hipStream_t stream) {
     const int block_size = 512;
     // launch just enough blocks to fill the grid. deliberately no DIV_CEIL.
     // having one block less than possible is a tiny performance hit, having
@@ -82,8 +83,8 @@ void global_norm_squared(float* out, const T* values, size_t count, ptrdiff_t st
     assert(gx * gy < 1024);  // we want to later accumulate the block sums in a single block
 
     if (reset) {
-        cudaCheck(cudaMemsetAsync(out, 0, max_num_block_sums * sizeof(float), stream));
+        cudaCheck(hipMemsetAsync(out, 0, max_num_block_sums * sizeof(float), stream));
     }
     global_norm_squared_kernel<<<dim3(gx, gy), block_size, 0, stream>>>(out, values, count, stride);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }

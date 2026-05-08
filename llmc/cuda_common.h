@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 Common utilities for CUDA code.
 */
@@ -9,12 +10,11 @@ Common utilities for CUDA code.
 #include <math.h>
 #include <string>
 #include <type_traits>      // std::bool_constant
-#include <cuda_runtime.h>
-#include <nvtx3/nvToolsExt.h>
-#include <nvtx3/nvToolsExtCudaRt.h>
-#include <cuda_profiler_api.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
+#include <hip/hip_runtime.h>
+#include <roctracer/roctx.h>
+#include <hip/hip_runtime_api.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
 
 #include "utils.h"
 
@@ -24,7 +24,7 @@ Common utilities for CUDA code.
 // Device properties of the CUDA device used in this process
 // defined as extern here because the individual kernels wish to use it
 // but it is actually created and instantiated in the main program file
-extern cudaDeviceProp deviceProp;
+extern hipDeviceProp_t deviceProp;
 
 // WarpSize is not a compile time constant
 // Defining here like this possibly allows the compiler to optimize better
@@ -32,7 +32,7 @@ extern cudaDeviceProp deviceProp;
 
 // try to make sure that 2 blocks fit on A100/H100 to maximise latency tolerance
 // this needs to be defines rather than queried to be used for __launch_bounds__
-#if __CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 900
+#if __HIP_DEVICE_COMPILE__ && (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__))
 #define MAX_1024_THREADS_BLOCKS 2
 #else
 #define MAX_1024_THREADS_BLOCKS 1
@@ -49,20 +49,20 @@ constexpr std::bool_constant<true> False;
 // Error checking
 
 // CUDA error checking. Underscore added so this function can be called directly not just via macro
-inline void cudaCheck_(cudaError_t error, const char *file, int line) {
-  if (error != cudaSuccess) {
-    printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line, cudaGetErrorString(error));
+inline void cudaCheck_(hipError_t error, const char *file, int line) {
+  if (error != hipSuccess) {
+    printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line, hipGetErrorString(error));
     exit(EXIT_FAILURE);
   }
 };
 #define cudaCheck(err) (cudaCheck_(err, __FILE__, __LINE__))
 
-// like cudaFree, but checks for errors _and_ resets the pointer.
+// like hipFree, but checks for errors _and_ resets the pointer.
 template<class T>
 inline void cudaFreeCheck(T** ptr, const char *file, int line) {
-    cudaError_t error = cudaFree(*ptr);
-    if (error != cudaSuccess) {
-        printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line, cudaGetErrorString(error));
+    hipError_t error = hipFree(*ptr);
+    if (error != hipSuccess) {
+        printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line, hipGetErrorString(error));
         exit(EXIT_FAILURE);
     }
     *ptr = nullptr;
@@ -87,7 +87,7 @@ typedef float floatX;
 typedef half floatX;
 #define PRECISION_MODE PRECISION_FP16
 #else // Default to bfloat16
-typedef __nv_bfloat16 floatX;
+typedef __hip_bfloat16 floatX;
 #define PRECISION_MODE PRECISION_BF16
 #endif
 
@@ -98,28 +98,19 @@ typedef __nv_bfloat16 floatX;
 // our own versions if none already exist, otherwise the compiler will complain.
 // If not, you easily get "no viable overload" (for sm52) and "function already exists" (sm_80)
 
-#if defined(ENABLE_BF16) && (__CUDACC_VER_MAJOR__ < 12) && !((__CUDA_ARCH__ >= 800) || !defined(__CUDA_ARCH__))
-__device__ floatX __ldcs(const floatX* address) {
-    unsigned short bf = __ldcs(reinterpret_cast<const unsigned short*>(address));
-    return __nv_bfloat16_raw{bf};
-}
-
-__device__ void __stcs(floatX* address, floatX value) {
-    __stcs(reinterpret_cast<unsigned short*>(address), ((__nv_bfloat16_raw)value).x);
-}
-#endif
+// HIP: __ldcs and __stcs are not available; load128cs/store128cs use regular loads/stores (see cuda_utils.cuh)
 
 // ----------------------------------------------------------------------------
 // Profiler utils
 
 class NvtxRange {
  public:
-    NvtxRange(const char* s) { nvtxRangePush(s); }
+    NvtxRange(const char* s) { roctxRangePush(s); }
     NvtxRange(const std::string& base_str, int number) {
         std::string range_string = base_str + " " + std::to_string(number);
-        nvtxRangePush(range_string.c_str());
+        roctxRangePush(range_string.c_str());
     }
-    ~NvtxRange() { nvtxRangePop(); }
+    ~NvtxRange() { roctxRangePop(); }
 };
 #define NVTX_RANGE_FN() NvtxRange nvtx_range(__FUNCTION__)
 
@@ -127,10 +118,10 @@ class NvtxRange {
 // Utilities to Read & Write between CUDA memory <-> files
 
 // copy num_bytes from device pointer src into file dest, using double buffering running on the given stream.
-inline void device_to_file(FILE* dest, void* src, size_t num_bytes, size_t buffer_size, cudaStream_t stream) {
+inline void device_to_file(FILE* dest, void* src, size_t num_bytes, size_t buffer_size, hipStream_t stream) {
     // allocate pinned buffer for faster, async transfer
     char* buffer_space;
-    cudaCheck(cudaMallocHost(&buffer_space, 2*buffer_size));
+    cudaCheck(hipHostMalloc(&buffer_space, 2*buffer_size));
     // split allocation in two
     void* read_buffer = buffer_space;
     void* write_buffer = buffer_space + buffer_size;
@@ -138,8 +129,8 @@ inline void device_to_file(FILE* dest, void* src, size_t num_bytes, size_t buffe
     // prime the read buffer; first copy means we have to wait
     char* gpu_read_ptr = (char*)src;
     size_t copy_amount = std::min(buffer_size, num_bytes);
-    cudaCheck(cudaMemcpyAsync(read_buffer, gpu_read_ptr, copy_amount, cudaMemcpyDeviceToHost, stream));
-    cudaCheck(cudaStreamSynchronize(stream));
+    cudaCheck(hipMemcpyAsync(read_buffer, gpu_read_ptr, copy_amount, hipMemcpyDeviceToHost, stream));
+    cudaCheck(hipStreamSynchronize(stream));
     size_t rest_bytes = num_bytes - copy_amount;
     size_t write_buffer_size = copy_amount;
     gpu_read_ptr += copy_amount;
@@ -149,10 +140,10 @@ inline void device_to_file(FILE* dest, void* src, size_t num_bytes, size_t buffe
     while(rest_bytes > 0) {
         // initiate next read
         copy_amount = std::min(buffer_size, rest_bytes);
-        cudaCheck(cudaMemcpyAsync(read_buffer, gpu_read_ptr, copy_amount, cudaMemcpyDeviceToHost, stream));
+        cudaCheck(hipMemcpyAsync(read_buffer, gpu_read_ptr, copy_amount, hipMemcpyDeviceToHost, stream));
         // while this is going on, transfer the write buffer to disk
         fwriteCheck(write_buffer, 1, write_buffer_size, dest);
-        cudaCheck(cudaStreamSynchronize(stream));     // wait for both buffers to be ready.
+        cudaCheck(hipStreamSynchronize(stream));     // wait for both buffers to be ready.
 
         std::swap(read_buffer, write_buffer);
         rest_bytes -= copy_amount;
@@ -162,16 +153,16 @@ inline void device_to_file(FILE* dest, void* src, size_t num_bytes, size_t buffe
 
     // make sure to write the last remaining write buffer
     fwriteCheck(write_buffer, 1, write_buffer_size, dest);
-    cudaCheck(cudaFreeHost(buffer_space));
+    cudaCheck(hipHostFree(buffer_space));
 }
 
 // copy num_bytes from file src into device pointer dest, using double buffering running on the given stream.
-inline void file_to_device(void* dest, FILE* src, size_t num_bytes, size_t buffer_size, cudaStream_t stream) {
+inline void file_to_device(void* dest, FILE* src, size_t num_bytes, size_t buffer_size, hipStream_t stream) {
      // allocate pinned buffer for faster, async transfer
      // from the docs (https://developer.download.nvidia.com/compute/DevZone/docs/html/C/doc/html/group__CUDART__HIGHLEVEL_ge439496de696b166ba457dab5dd4f356.html)
      // WC memory is a good option for buffers that will be written by the CPU and read by the device via mapped pinned memory or host->device transfers.
     char* buffer_space;
-    cudaCheck(cudaMallocHost(&buffer_space, 2*buffer_size, cudaHostAllocWriteCombined));
+    cudaCheck(hipHostMalloc(&buffer_space, 2*buffer_size, hipHostMallocWriteCombined));
     // split allocation in two
     void* read_buffer = buffer_space;
     void* write_buffer = buffer_space + buffer_size;
@@ -189,11 +180,11 @@ inline void file_to_device(void* dest, FILE* src, size_t num_bytes, size_t buffe
     while(rest_bytes > 0) {
         // initiate next read
         copy_amount = std::min(buffer_size, rest_bytes);
-        cudaCheck(cudaMemcpyAsync(gpu_write_ptr, write_buffer, write_buffer_size, cudaMemcpyHostToDevice, stream));
+        cudaCheck(hipMemcpyAsync(gpu_write_ptr, write_buffer, write_buffer_size, hipMemcpyHostToDevice, stream));
         gpu_write_ptr += write_buffer_size;
         // while this is going on, read from disk
         freadCheck(read_buffer, 1, copy_amount, src);
-        cudaCheck(cudaStreamSynchronize(stream));     // wait for both buffers to be ready.
+        cudaCheck(hipStreamSynchronize(stream));     // wait for both buffers to be ready.
 
         std::swap(read_buffer, write_buffer);
         rest_bytes -= copy_amount;
@@ -201,9 +192,9 @@ inline void file_to_device(void* dest, FILE* src, size_t num_bytes, size_t buffe
     }
 
     // copy the last remaining write buffer to gpu
-    cudaCheck(cudaMemcpyAsync(gpu_write_ptr, write_buffer, write_buffer_size, cudaMemcpyHostToDevice, stream));
-    cudaCheck(cudaStreamSynchronize(stream));
-    cudaCheck(cudaFreeHost(buffer_space));
+    cudaCheck(hipMemcpyAsync(gpu_write_ptr, write_buffer, write_buffer_size, hipMemcpyHostToDevice, stream));
+    cudaCheck(hipStreamSynchronize(stream));
+    cudaCheck(hipHostFree(buffer_space));
 }
 
 #endif // CUDA_COMMON_H

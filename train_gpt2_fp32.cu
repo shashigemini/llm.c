@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 GPT-2 Transformer Neural Net trained in raw CUDA
 Non-trivial notes to be aware of:
@@ -21,9 +22,9 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #include <unistd.h>
 
 // GPU / CUDA related
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
-#include <cooperative_groups.h>
+#include <hipblas.h>
+#include <hip/hip_runtime.h>
+#include <hip/hip_cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 // our own utilities
 // defines: fopenCheck, freadCheck, fcloseCheck, fseekCheck, mallocCheck
@@ -40,27 +41,27 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #define CEIL_DIV(M, N) (((M) + (N)-1) / (N))
 
 // CUDA error checking
-void cudaCheck(cudaError_t error, const char *file, int line) {
-  if (error != cudaSuccess) {
+void cudaCheck(hipError_t error, const char *file, int line) {
+  if (error != hipSuccess) {
     printf("[CUDA ERROR] at file %s:%d:\n%s\n", file, line,
-           cudaGetErrorString(error));
+           hipGetErrorString(error));
     exit(EXIT_FAILURE);
   }
 };
 #define cudaCheck(err) (cudaCheck(err, __FILE__, __LINE__))
 
 // cuBLAS error checking
-void cublasCheck(cublasStatus_t status, const char *file, int line)
+void cublasCheck(hipblasStatus_t status, const char *file, int line)
 {
-    if (status != CUBLAS_STATUS_SUCCESS) {
+    if (status != HIPBLAS_STATUS_SUCCESS) {
         printf("[cuBLAS ERROR]: %d %s %d\n", status, file, line);
         exit(EXIT_FAILURE);
     }
 }
 #define cublasCheck(status) { cublasCheck((status), __FILE__, __LINE__); }
 
-static cublasComputeType_t cublas_compute_type;
-cublasHandle_t cublas_handle;
+static hipblasComputeType_t cublas_compute_type;
+hipblasHandle_t cublas_handle;
 
 namespace cg = cooperative_groups;
 
@@ -134,7 +135,7 @@ __global__ void layernorm_forward_kernel3(float* __restrict__ out, float* __rest
     sum = cg::reduce(warp, sum, cg::plus<float>{});
     float m = sum / C;
     if(warp.thread_rank() == 0 && mean != nullptr) {
-        __stcs(mean + idx, m);
+        mean + idx = m;
     }
 
     // rstd
@@ -146,7 +147,7 @@ __global__ void layernorm_forward_kernel3(float* __restrict__ out, float* __rest
     sum = cg::reduce(warp, sum, cg::plus<float>{});
     float s = rsqrtf(sum / C + 1e-5f);
     if(warp.thread_rank() == 0 && rstd != nullptr) {
-        __stcs(rstd + idx, s);
+        rstd + idx = s;
     }
 
     // final normalization and scaling by weight/bias
@@ -155,8 +156,8 @@ __global__ void layernorm_forward_kernel3(float* __restrict__ out, float* __rest
         // load and store using the .cs "streaming" hint to the compiler,
         // indicating that this data will not be reused soon, and can be streamed through the caches
         // this allows the threads to get more cache-hits for the (shared) weight and bias parameters
-        float n = s * (__ldcs(x+c) - m);
-        __stcs(o+c, n * weight[c] + bias[c]);
+        float n = s * (x+c - m);
+        o+c = n * weight[c] + bias[c];
     }
 }
 
@@ -175,9 +176,9 @@ __global__ void permute_kernel(float* q, float* k, float* v,
         int n = rest / d;
         int d_ = rest % d;
         int inp_idx = (b * N * 3 * NH * d) + (n * 3 * NH * d) + (0 * NH * d) + (nh_ * d) + d_;
-        q[idx] = __ldcs(&inp[inp_idx]);
-        k[idx] = __ldcs(&inp[inp_idx + NH * d]);
-        v[idx] = __ldcs(&inp[inp_idx + 2 * (NH * d)]);
+        q[idx] = inp[inp_idx];
+        k[idx] = inp[inp_idx + NH * d];
+        v[idx] = inp[inp_idx + 2 * (NH * d]);
     }
 }
 
@@ -212,7 +213,7 @@ __global__ void unpermute_kernel(float* inp, float *out, int B, int N, int NH, i
         int n = rest / d;
         int d_ = rest % d;
         int other_idx = (b * NH * N * d) + (n * NH * d) + (nh_ * d) + d_;
-        out[other_idx] = __ldcs(&inp[idx]);
+        out[other_idx] = inp[idx];
     }
 }
 
@@ -294,15 +295,15 @@ __global__ void softmax_forward_kernel5(float* out, float inv_temperature, const
     // divide the whole row by the sum
     for (int i = warp.thread_rank(); i <= own_pos; i += warp.size()) {
         // recalculation is faster than doing the round-trip through memory.
-        float ev = expf(inv_temperature * (__ldcs(x + i) - global_maxval));
-        __stcs(out + idx * T + i, ev * norm);
+        float ev = expf(inv_temperature * (x + i - global_maxval));
+        out + idx * T + i = ev * norm;
     }
 }
 
 __global__ void residual_forward_kernel(float* out, float* inp1, float* inp2, int N) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < N) {
-        out[idx] = __ldcs(&inp1[idx]) + __ldcs(&inp2[idx]);
+        out[idx] = inp1[idx] + inp2[idx];
     }
 }
 
@@ -482,8 +483,8 @@ __global__ void softmax_autoregressive_backward_kernel(float* dpreatt, const flo
         for (int t3 = block.thread_rank(); t3 <= t; t3 += BlockSize) {
             // don't touch the cache. Some parts will still be here from the previous loop, and
             // we want to exploit those.
-            float acc = __ldcs(att_bth + t3) * (__ldcs(datt_bth + t3) - local_sum);
-            __stcs(dpreatt_bth + t3, scale * acc);
+            float acc = att_bth + t3 * (datt_bth + t3 - local_sum);
+            dpreatt_bth + t3 = scale * acc;
         }
     }
 }
@@ -596,7 +597,7 @@ __global__ void fused_classifier_kernel3(float* logits, float* losses, float* pr
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
         // this is the 2nd read of logits after the one in prepare_softmax2
         // this data will never be needed again, so we reduce cache persistence
-        float v = __ldcs(&logits_vec[i]);
+        float v = logits_vec[i];
         float prob = expf(v - sp.Offset) * sp.Scale;
         if (probs != NULL) {
             probs[idx * P + i] = prob;
@@ -698,7 +699,7 @@ void encoder_forward(float* out,
     const int N = B * T * C;
     const int grid_size = CEIL_DIV(N / 4, block_size);
     encoder_forward_kernel3<<<grid_size, block_size>>>((float4*) out, inp, (float4*) wte, (float4*) wpe, B, T, C);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void encoder_backward(float* dwte, float* dwpe,
@@ -708,7 +709,7 @@ void encoder_backward(float* dwte, float* dwpe,
     const int block_size = 256;
     const int grid_size = CEIL_DIV(N, block_size);
     encoder_backward_kernel<<<grid_size, block_size>>>(dwte, dwpe, dout, inp, B, T, C);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void layernorm_forward(float* out, float* mean, float* rstd,
@@ -718,7 +719,7 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     const int N = B * T;
     const int grid_size = CEIL_DIV(N * 32, block_size);
     layernorm_forward_kernel3<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // kernel 1 is the most naive matmul kernel
@@ -732,7 +733,7 @@ void matmul_forward(float* out,
     dim3 gridDim(CEIL_DIV(B * T, 8*sqrt_block_size), CEIL_DIV(OC, 8*sqrt_block_size));
     dim3 blockDim(sqrt_block_size, sqrt_block_size);
     matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void attention_forward(float* out, float* qkvr, float* att,
@@ -756,51 +757,51 @@ void attention_forward(float* out, float* qkvr, float* att,
     int total_threads = B * NH * T * HS;
     int num_blocks = CEIL_DIV(total_threads, block_size);
     permute_kernel<<<num_blocks, block_size>>>(q, k, v, inp, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 
     // batched matrix multiply with cuBLAS
     const float alpha = 1.0f;
     const float beta = 0.0f;
     float* preatt = inp;
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &alpha, k, HS, T * HS, q, HS, T * HS, &beta, preatt, T, T * T, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N, T, T, HS, &alpha, k, HS, T * HS, q, HS, T * HS, &beta, preatt, T, T * T, B * NH));
 
     // multiply all elements of preatt elementwise by scale
     float scale = 1.0 / sqrtf(HS);
     int grid_size = CEIL_DIV(B * NH * T * 32, softmax_block_size);
     softmax_forward_kernel5<<<grid_size, softmax_block_size>>>(att, scale, preatt, B * NH, T);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 
     // new approach: first cuBLAS another batched matmul
     float* vaccum = inp;
     // y = att @ v # (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &alpha, v, HS, T * HS, att, T, T * T, &beta, vaccum, HS, T * HS, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_N, HS, T, T, &alpha, v, HS, T * HS, att, T, T * T, &beta, vaccum, HS, T * HS, B * NH));
 
     // now unpermute
     // y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
     num_blocks = CEIL_DIV(B * T * C, block_size);
     unpermute_kernel<<<num_blocks, block_size>>>(vaccum, out, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void residual_forward(float* out, float* inp1, float* inp2, int N) {
     const int block_size = 256;
     const int grid_size = CEIL_DIV(N, block_size);
     residual_forward_kernel<<<grid_size, block_size>>>(out, inp1, inp2, N);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void gelu_forward(float* out, const float* inp, int N) {
     const int block_size = 128;
     const int grid_size = CEIL_DIV(N, block_size);
     gelu_forward_kernel<<<grid_size, block_size>>>(out, inp, N);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void gelu_backward(float* dinp, const float* inp, const float* dout, const int N) {
     const int block_size = 128;
     const int grid_size = CEIL_DIV(N, block_size);
     gelu_backward_kernel<<<grid_size, block_size>>>(dinp, inp, dout, N);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void matmul_backward(float* dinp, float* dweight, float* dbias,
@@ -809,15 +810,15 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
     float one = 1.0f;
     float zero = 0.0f;
     // backward to input, uses = in the backward pass (set the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+    cublasCheck(hipblasSgemm(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
     // backward to weight, uses += in the backward pass (accumulate the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
+    cublasCheck(hipblasSgemm(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
     // backward to bias, if given, does a +=
     if (dbias != NULL) {
         const int block_size = 1024;
         const int grid_size = OC / 32; // for now, OC must be divisible by 32 for this kernel to work
         matmul_backward_bias_kernel4<<<grid_size, block_size, block_size * sizeof(float)>>>(dbias, dout, B, T, OC);
-        cudaCheck(cudaGetLastError());
+        cudaCheck(hipGetLastError());
     }
 }
 
@@ -829,7 +830,7 @@ void layernorm_backward(float* dinp, float* dweight, float* dbias,
     const int grid_size = CEIL_DIV(32*N, block_size);
     size_t shared_mem_size = 2 * C * sizeof(float);
     layernorm_backward_kernel2<<<grid_size, block_size, shared_mem_size>>>(dinp, dweight, dbias, dout, inp, weight, mean, rstd, B, T, C);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // the sequence of transformations in this compound op is:
@@ -854,24 +855,24 @@ void attention_backward(float* dinp, float* dqkvr, float* dpreatt, float* datt, 
     // backward through the unpermute operation
     int num_blocks = CEIL_DIV(B * T * C, block_size);
     unpermute_kernel_backward<<<num_blocks, block_size>>>(scratch, dout, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
     // backward into datt
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &one, v, HS, T * HS, scratch, HS, T * HS, &zero, datt, T, T * T, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N, T, T, HS, &one, v, HS, T * HS, scratch, HS, T * HS, &zero, datt, T, T * T, B * NH));
     // backward into dv
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, scratch, HS, T * HS, att, T, T * T, &zero, dv, HS, T * HS, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_T, HS, T, T, &one, scratch, HS, T * HS, att, T, T * T, &zero, dv, HS, T * HS, B * NH));
     // backward into preatt
     int hs = C / NH; // head size
     float scale = 1.0f / sqrtf(hs);
     softmax_autoregressive_backward_kernel<<<dim3(T / 4, B * NH), 256>>>(dpreatt, datt, att, B, T, C, scale);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
     // backward into q
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &one, k, HS, T * HS, dpreatt, T, T * T, &zero, dq, HS, T * HS, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_N, HS, T, T, &one, k, HS, T * HS, dpreatt, T, T * T, &zero, dq, HS, T * HS, B * NH));
     // backward into k
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, q, HS, T * HS, dpreatt, T, T * T, &zero, dk, HS, T * HS, B * NH));
+    cublasCheck(hipblasSgemmStridedBatched(cublas_handle, HIPBLAS_OP_N, HIPBLAS_OP_T, HS, T, T, &one, q, HS, T * HS, dpreatt, T, T * T, &zero, dk, HS, T * HS, B * NH));
     // backward into inp
     num_blocks = CEIL_DIV(B * NH * T * HS, block_size);
     permute_kernel_backward<<<num_blocks, block_size>>>(dinp, dq, dk, dv, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // replaces logits with logit gradients
@@ -882,7 +883,7 @@ void fused_classifier3(float* logits, float* losses,
     const int N = B * T;
     const int grid_size = N;
     fused_classifier_kernel3<<<grid_size, block_size>>>(logits, losses, NULL, dlosses, targets, B, T, V, P);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // ----------------------------------------------------------------------------
@@ -952,7 +953,7 @@ float* malloc_and_point_parameters(ParameterTensors* params, size_t* param_sizes
     // malloc all parameters all at once on the device
     float* params_memory;
     if (on_device) {
-        cudaCheck(cudaMalloc((void**)&params_memory, num_parameters * sizeof(float)));
+        cudaCheck(hipMalloc((void**)&params_memory, num_parameters * sizeof(float)));
     } else {
         params_memory = (float*)mallocCheck(num_parameters * sizeof(float));
     }
@@ -1056,7 +1057,7 @@ float* malloc_and_point(float** targets[], const size_t* act_sizes, int n) {
         num_activations += act_sizes[i];
     }
     float* acts_memory;
-    cudaCheck(cudaMalloc((void**)&acts_memory, num_activations * sizeof(float)));
+    cudaCheck(hipMalloc((void**)&acts_memory, num_activations * sizeof(float)));
     float* acts_memory_iterator = acts_memory;
     for (size_t i = 0; i < n; i++) {
         *(targets[i]) = acts_memory_iterator;
@@ -1110,7 +1111,7 @@ typedef struct {
     int* inputs; // the input tokens for the current forward pass
     int* targets; // the target tokens for the current forward pass
     float mean_loss; // after a forward pass with targets, will be populated with the mean loss
-    float* cpu_losses; // CPU buffer to copy the losses to, allocated with cudaMallocHost
+    float* cpu_losses; // CPU buffer to copy the losses to, allocated with hipHostMalloc
 } GPT2;
 
 void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
@@ -1151,7 +1152,7 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char* checkpoint_path) {
     // read in all the parameters from file and copy them to device
     float* params_memory_cpu = (float*)mallocCheck(num_parameters * sizeof(float));
     freadCheck(params_memory_cpu, sizeof(float), num_parameters, model_file);
-    cudaCheck(cudaMemcpy(model->params_memory, params_memory_cpu, num_parameters * sizeof(float), cudaMemcpyHostToDevice));
+    cudaCheck(hipMemcpy(model->params_memory, params_memory_cpu, num_parameters * sizeof(float), hipMemcpyHostToDevice));
     free(params_memory_cpu);
     fcloseCheck(model_file);
 
@@ -1208,9 +1209,9 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         model->acts_memory = malloc_and_point_activations(&model->acts, model->act_sizes);
         printf("allocated %zu MiB for activations\n", (num_activations * sizeof(float)) >> 20); // >> 20 is /(1024*1024)
         // also create memory for caching inputs and targets
-        cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
-        cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
-        cudaCheck(cudaMallocHost((void**)&model->cpu_losses, B * T * sizeof(float)));
+        cudaCheck(hipMalloc((void**)&model->inputs, B * T * sizeof(int)));
+        cudaCheck(hipMalloc((void**)&model->targets, B * T * sizeof(int)));
+        cudaCheck(hipHostMalloc((void**)&model->cpu_losses, B * T * sizeof(float)));
     } else {
         // validate B,T is consistent with how we've allocated the memory before
         // in principle we could get more clever here in the future, for now this is safest
@@ -1221,9 +1222,9 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
     }
 
     // copy inputs/targets to the model
-    cudaCheck(cudaMemcpy(model->inputs, inputs, B * T * sizeof(int), cudaMemcpyHostToDevice));
+    cudaCheck(hipMemcpy(model->inputs, inputs, B * T * sizeof(int), hipMemcpyHostToDevice));
     if (targets != NULL) {
-        cudaCheck(cudaMemcpy(model->targets, targets, B * T * sizeof(int), cudaMemcpyHostToDevice));
+        cudaCheck(hipMemcpy(model->targets, targets, B * T * sizeof(int), hipMemcpyHostToDevice));
     }
 
     // forward pass
@@ -1294,7 +1295,7 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         fused_classifier3(acts.output, acts.losses, NULL, model->targets, B, T, V, Vp);
         // for convenience also evaluate the mean loss (TODO re-think this compute+sync point)
         // move the (B,T) losses to CPU
-        cudaCheck(cudaMemcpy(model->cpu_losses, acts.losses, B * T * sizeof(float), cudaMemcpyDeviceToHost));
+        cudaCheck(hipMemcpy(model->cpu_losses, acts.losses, B * T * sizeof(float), hipMemcpyDeviceToHost));
         float mean_loss = 0.0f;
         for (int i=0; i<B*T; i++) { mean_loss += model->cpu_losses[i]; }
         mean_loss /= B*T;
@@ -1307,8 +1308,8 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
 }
 
 void gpt2_zero_grad(GPT2 *model) {
-    if (model->grads_acts_memory != NULL) { cudaCheck(cudaMemset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float))); }
-    if (model->grads_memory != NULL) { cudaCheck(cudaMemset(model->grads_memory, 0, model->num_parameters * sizeof(float))); }
+    if (model->grads_acts_memory != NULL) { cudaCheck(hipMemset(model->grads_acts_memory, 0, model->num_grad_acts * sizeof(float))); }
+    if (model->grads_memory != NULL) { cudaCheck(hipMemset(model->grads_memory, 0, model->num_parameters * sizeof(float))); }
 }
 
 void gpt2_backward(GPT2 *model) {
@@ -1440,10 +1441,10 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
 
     // lazily allocate the memory for m_memory and v_memory
     if (model->m_memory == NULL) {
-        cudaCheck(cudaMalloc((void**)&model->m_memory, model->num_parameters * sizeof(float)));
-        cudaCheck(cudaMalloc((void**)&model->v_memory, model->num_parameters * sizeof(float)));
-        cudaCheck(cudaMemset(model->m_memory, 0, model->num_parameters * sizeof(float)));
-        cudaCheck(cudaMemset(model->v_memory, 0, model->num_parameters * sizeof(float)));
+        cudaCheck(hipMalloc((void**)&model->m_memory, model->num_parameters * sizeof(float)));
+        cudaCheck(hipMalloc((void**)&model->v_memory, model->num_parameters * sizeof(float)));
+        cudaCheck(hipMemset(model->m_memory, 0, model->num_parameters * sizeof(float)));
+        cudaCheck(hipMemset(model->v_memory, 0, model->num_parameters * sizeof(float)));
         printf("allocated %zu MiB for AdamW optimizer state m\n", (model->num_parameters * sizeof(float)) >> 20);
         printf("allocated %zu MiB for AdamW optimizer state v\n", (model->num_parameters * sizeof(float)) >> 20);
     }
@@ -1455,19 +1456,19 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
     adamw_kernel2<<<num_blocks, block_size>>>(model->params_memory, model->grads_memory, model->m_memory, model->v_memory,
                                               model->num_parameters,
                                               learning_rate, beta1, beta2, beta1_correction, beta2_correction, eps, weight_decay);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 void gpt2_free(GPT2 *model) {
-    cudaCheck(cudaFree(model->params_memory));
-    cudaCheck(cudaFree(model->grads_memory));
-    cudaCheck(cudaFree(model->m_memory));
-    cudaCheck(cudaFree(model->v_memory));
-    cudaCheck(cudaFree(model->acts_memory));
-    cudaCheck(cudaFree(model->grads_acts_memory));
-    cudaCheck(cudaFree(model->inputs));
-    cudaCheck(cudaFree(model->targets));
-    cudaFreeHost(model->cpu_losses);
+    cudaCheck(hipFree(model->params_memory));
+    cudaCheck(hipFree(model->grads_memory));
+    cudaCheck(hipFree(model->m_memory));
+    cudaCheck(hipFree(model->v_memory));
+    cudaCheck(hipFree(model->acts_memory));
+    cudaCheck(hipFree(model->grads_acts_memory));
+    cudaCheck(hipFree(model->inputs));
+    cudaCheck(hipFree(model->targets));
+    hipHostFree(model->cpu_losses);
 }
 
 #ifndef TESTING
@@ -1606,16 +1607,16 @@ int main(int argc, char *argv[]) {
 
     // set up the device
     int deviceIdx = 0;
-    cudaCheck(cudaSetDevice(deviceIdx));
-    cudaDeviceProp deviceProp;
-    cudaGetDeviceProperties(&deviceProp, deviceIdx);
+    cudaCheck(hipSetDevice(deviceIdx));
+    hipDeviceProp_t deviceProp;
+    hipGetDeviceProperties(&deviceProp, deviceIdx);
     // setup cuBLAS and cuBLASLt
-    cublasCheck(cublasCreate(&cublas_handle));
+    cublasCheck(hipblasCreate(&cublas_handle));
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
     int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
-    cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
-    cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
+    cublas_compute_type = enable_tf32 ? HIPBLAS_COMPUTE_32F_FAST_TF32 : HIPBLAS_COMPUTE_32F;
+    hipblasMath_t cublas_math_mode = enable_tf32 ? HIPBLAS_TF32_TENSOR_OP_MATH : HIPBLAS_DEFAULT_MATH;
+    cublasCheck(hipblasSetMathMode(cublas_handle, cublas_math_mode));
     printf("| device                | %-50s |\n", deviceProp.name);
     printf("| TF32                  | %-50s |\n", enable_tf32 ? "enabled" : "disabled");
     printf("+-----------------------+----------------------------------------------------+\n");
@@ -1699,7 +1700,7 @@ int main(int argc, char *argv[]) {
                 // get the V-dimensional vector probs[0, t-1, :]
                 float* logits = model.acts.output + (t - 1) * model.config.padded_vocab_size;
                 // move probs back to CPU and sample (note we only move the first vocab_size logits, ignoring the padding)
-                cudaCheck(cudaMemcpy(cpu_logits, logits, model.config.vocab_size * sizeof(float), cudaMemcpyDeviceToHost));
+                cudaCheck(hipMemcpy(cpu_logits, logits, model.config.vocab_size * sizeof(float), hipMemcpyDeviceToHost));
                 float coin = random_f32(&rng_state);
                 int next_token = sample_softmax(cpu_logits, model.config.vocab_size, coin);
                 gen_tokens[t] = next_token;
@@ -1729,7 +1730,7 @@ int main(int argc, char *argv[]) {
         gpt2_zero_grad(&model);
         gpt2_backward(&model);
         gpt2_update(&model, learning_rate, 0.9f, 0.999f, 1e-8f, 0.0f, step+1);
-        cudaCheck(cudaDeviceSynchronize()); // finish all CUDA work to get correct precise timings
+        cudaCheck(hipDeviceSynchronize()); // finish all CUDA work to get correct precise timings
         clock_gettime(CLOCK_MONOTONIC, &end);
         double time_elapsed_s = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
         total_sum_iteration_time_s += time_elapsed_s;
@@ -1747,7 +1748,7 @@ int main(int argc, char *argv[]) {
     gpt2_free(&model);
     free(cpu_logits);
     free(gen_tokens);
-    cublasCheck(cublasDestroy(cublas_handle));
+    cublasCheck(hipblasDestroy(cublas_handle));
     logger_free(&logger);
 
     return 0;

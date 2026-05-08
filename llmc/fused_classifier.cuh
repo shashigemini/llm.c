@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 Fused Classifier:
 - Forwards the Cross Entropy Loss
@@ -124,7 +125,7 @@ __global__ void __launch_bounds__(1024, MAX_1024_THREADS_BLOCKS)
         float indicator = (i == ix) ? 1.0f : 0.0f;
         float dlogit = (prob - indicator) * dloss;
         if (WriteDLogits){
-            __stcs(logits + idx * P + i, (floatX)dlogit);
+            logits[idx * P + i] = (floatX)dlogit;
         }
         if (WriteProbs) {
             probs[idx * P + i] = (floatX)prob;
@@ -139,11 +140,11 @@ __global__ void __launch_bounds__(1024, MAX_1024_THREADS_BLOCKS)
 template <typename Type, bool WriteDLogits>
 void fused_classifier(Type* logits, float* losses,
                       const float dloss, const int* targets,
-                      int B, int T, int V, int P, std::bool_constant<WriteDLogits> write_dlogits, cudaStream_t stream) {
+                      int B, int T, int V, int P, std::bool_constant<WriteDLogits> write_dlogits, hipStream_t stream) {
     NVTX_RANGE_FN();
     const int block_size = 1024;
     const int N = B * T;
     const int grid_size = N;
     fused_classifier_kernel5<<<grid_size, block_size, 0, stream>>>(logits, losses, (floatX*)NULL, dloss, targets, B, T, V, P, write_dlogits);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }

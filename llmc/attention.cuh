@@ -1,3 +1,4 @@
+#include "hip/hip_runtime.h"
 /*
 Attention, as a fallback when we do not use the Flash Attention from cuDNN
 */
@@ -27,9 +28,9 @@ __global__ void permute_kernel(floatX* q, floatX* k, floatX* v,
     int n = rest / d;
     int d_ = rest % d;
     int inp_idx = (b * N * 3 * NH * d) + (n * 3 * NH * d) + (0 * NH * d) + (nh_ * d) + d_;
-    q[idx] = __ldcs(&inp[inp_idx]);
-    k[idx] = __ldcs(&inp[inp_idx + NH * d]);
-    v[idx] = __ldcs(&inp[inp_idx + 2 * (NH * d)]);
+    q[idx] = inp[inp_idx];
+    k[idx] = inp[inp_idx + NH * d];
+    v[idx] = inp[inp_idx + 2 * (NH * d)];
 }
 
 __global__ void permute_kernel_backward(floatX* dinp,
@@ -65,7 +66,7 @@ __global__ void unpermute_kernel(floatX* inp, floatX *out, int B, int N, int NH,
     int n = rest / d;
     int d_ = rest % d;
     int other_idx = (b * NH * N * d) + (n * NH * d) + (nh_ * d) + d_;
-    out[other_idx] = __ldcs(&inp[idx]);
+    out[other_idx] = inp[idx];
 }
 
 __global__ void unpermute_kernel_backward(floatX* dinp, const floatX *dout, int B, int N, int NH, int d) {
@@ -144,8 +145,8 @@ __global__ void softmax_forward_kernel5(floatX* out, float inv_temperature, cons
     // divide the whole row by the sum
     for (int i = lane_id; i <= own_pos; i += WARP_SIZE) {
         // recalculation is faster than doing the round-trip through memory.
-        float ev = expf(inv_temperature * ((float)__ldcs(x + i) - global_maxval));
-        __stcs(out + idx * T + i, (floatX)(ev * norm));
+        float ev = expf(inv_temperature * ((float)x[i] - global_maxval));
+        out[idx * T + i] = (floatX)(ev * norm);
     }
 }
 
@@ -179,11 +180,11 @@ __global__ void softmax_autoregressive_backward_inplace_kernel(floatX* datt, con
             // don't touch the cache. Some parts will still be here from the previous loop, and
             // we want to exploit those.
             if(t3 <= t) {
-                float acc = (float) __ldcs(att_bth + t3) * ((float) __ldcs(datt_bth + t3) - local_sum);
-                __stcs(dpreatt_bth + t3, (floatX) (scale * acc));
+                float acc = (float)att_bth[t3] * ((float)datt_bth[t3] - local_sum);
+                dpreatt_bth[t3] = (floatX)(scale * acc);
             } else {
                 // explicitly set non-causal elements to zero
-                __stcs(dpreatt_bth + t3, (floatX)0.f);
+                dpreatt_bth[t3] = (floatX)0.f;
             }
         }
     }
@@ -194,7 +195,7 @@ __global__ void softmax_autoregressive_backward_inplace_kernel(floatX* datt, con
 
 void attention_forward(floatX* out, floatX* qkvr, floatX* att,
                        floatX* inp,
-                       int B, int T, int C, int NH, cudaStream_t stream) {
+                       int B, int T, int C, int NH, hipStream_t stream) {
     NVTX_RANGE_FN();
     // Note: `inp` is not needed for backward pass, so we re-use it as a scratch buffer.
     // Its contents will be overwritten by this function.
@@ -231,7 +232,7 @@ void attention_forward(floatX* out, floatX* qkvr, floatX* att,
     // y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
     num_blocks = CEIL_DIV(B * T * C, block_size);
     unpermute_kernel<<<num_blocks, block_size, 0, stream>>>(vaccum, out, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }
 
 // the sequence of transformations in this compound op is:
@@ -239,7 +240,7 @@ void attention_forward(floatX* out, floatX* qkvr, floatX* att,
 void attention_backward(floatX* dinp, floatX* dqkvr, floatX* datt, floatX* scratch,
                         const floatX* dout,
                         const floatX* qkvr, const floatX* att,
-                        int B, int T, int C, int NH, cudaStream_t stream) {
+                        int B, int T, int C, int NH, hipStream_t stream) {
     NVTX_RANGE_FN();
     const int block_size = 256;
     const int HS = C / NH; // head size
@@ -272,5 +273,5 @@ void attention_backward(floatX* dinp, floatX* dqkvr, floatX* datt, floatX* scrat
     // backward into inp
     num_blocks = CEIL_DIV(B * NH * T * HS, block_size);
     permute_kernel_backward<<<num_blocks, block_size, 0, stream>>>(dinp, dq, dk, dv, B, T, NH, HS);
-    cudaCheck(cudaGetLastError());
+    cudaCheck(hipGetLastError());
 }

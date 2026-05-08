@@ -5,22 +5,42 @@ LDLIBS = -lm
 INCLUDES =
 CFLAGS_COND = -march=native
 
-# Find nvcc
-SHELL_UNAME = $(shell uname)
-REMOVE_FILES = rm -f
-OUTPUT_FILE = -o $@
-CUDA_OUTPUT_FILE = -o $@
+# ============================================================
+# ROCm/HIP configuration (replaces NVCC)
+# ============================================================
+ROCM_PATH ?= /opt/rocm
+HIP_CXX   := $(ROCM_PATH)/bin/amdclang++
+OFFLOAD_ARCH := gfx1150
+HIP_FLAGS    := -std=c++17 -O3 -x hip --offload-arch=$(OFFLOAD_ARCH) \
+                -I$(ROCM_PATH)/include \
+                -D__HIP_PLATFORM_AMD__
+HIP_LIBS := -L$(ROCM_PATH)/lib \
+            -lamdhip64 \
+            -lhipblas \
+            -lhipblaslt \
+            -lrocblas \
+            -lroctx64 \
+            -lroctracer64
 
-# Default O3 CPU optimization level for NVCC (0 for fastest compile time)
-FORCE_NVCC_O ?= 3
+# RCCL (optional, for multi-GPU)
+RCCL_LIB := $(shell ls $(ROCM_PATH)/lib/librccl.so 2>/dev/null)
+ifneq ($(RCCL_LIB),)
+  HIP_FLAGS += -DUSE_RCCL -DMULTI_GPU
+  HIP_LIBS  += -lrccl
+endif
 
-# NVCC flags
-# -t=0 is short for --threads, 0 = number of CPUs on the machine
-NVCC_FLAGS = --threads=0 -t=0 --use_fast_math -std=c++17 -O$(FORCE_NVCC_O)
-NVCC_LDFLAGS = -lcublas -lcublasLt
-NVCC_INCLUDES =
-NVCC_LDLIBS =
-NCLL_INCUDES =
+# MPI (optional, for multi-GPU)
+OPENMPI_DIR ?= /usr/lib/x86_64-linux-gnu/openmpi
+OPENMPI_LIB_PATH = $(OPENMPI_DIR)/lib/
+OPENMPI_INCLUDE_PATH = $(OPENMPI_DIR)/include/
+ifneq ($(NO_USE_MPI), 1)
+ifeq ($(shell [ -d $(OPENMPI_LIB_PATH) ] && [ -d $(OPENMPI_INCLUDE_PATH) ] && echo exists), exists)
+  HIP_FLAGS += -DUSE_MPI -I$(OPENMPI_INCLUDE_PATH)
+  HIP_LIBS  += -L$(OPENMPI_LIB_PATH) -lmpi
+endif
+endif
+
+# cuDNN not used on ROCm
 NVCC_CUDNN =
 # By default we don't build with cudnn because it blows up compile time from a few seconds to ~minute
 USE_CUDNN ?= 0
@@ -46,28 +66,16 @@ define file_exists_in_path
 endef
 endif
 
-ifneq ($(CI),true) # if not in CI, then use the GPU query
-  ifndef GPU_COMPUTE_CAPABILITY # set to defaults if: make GPU_COMPUTE_CAPABILITY=
-    ifneq ($(call file_exists_in_path, nvidia-smi),)
-      # Get the compute capabilities of all GPUs
-      # Remove decimal points, sort numerically in ascending order, and select the first (lowest) value
-      GPU_COMPUTE_CAPABILITY=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | sed 's/\.//g' | sort -n | head -n 1)
-      GPU_COMPUTE_CAPABILITY := $(strip $(GPU_COMPUTE_CAPABILITY))
-    endif
-  endif
-endif
-
-# set to defaults if - make GPU_COMPUTE_CAPABILITY= otherwise use the compute capability detected above
-ifneq ($(GPU_COMPUTE_CAPABILITY),)
-  NVCC_FLAGS += --generate-code arch=compute_$(GPU_COMPUTE_CAPABILITY),code=[compute_$(GPU_COMPUTE_CAPABILITY),sm_$(GPU_COMPUTE_CAPABILITY)]
-endif
 
 # autodect a lot of various supports on current platform
 $(info ---------------------------------------------)
 
+SHELL_UNAME = $(shell uname)
+REMOVE_FILES = rm -f
+OUTPUT_FILE = -o $@
+CUDA_OUTPUT_FILE = -o $@
+
 ifneq ($(OS), Windows_NT)
-  NVCC := $(shell which nvcc 2>/dev/null)
-  NVCC_LDFLAGS += -lnvidia-ml
 
   # Function to test if the compiler accepts a given flag.
   define check_and_add_flag
@@ -194,40 +202,8 @@ else
   endif
 endif
 
-# Check if NCCL is available, include if so, for multi-GPU training
-ifeq ($(NO_MULTI_GPU), 1)
-  $(info → Multi-GPU (NCCL) is manually disabled)
-else
-  ifneq ($(OS), Windows_NT)
-    # Detect if running on macOS or Linux
-    ifeq ($(SHELL_UNAME), Darwin)
-      $(info ✗ Multi-GPU on CUDA on Darwin is not supported, skipping NCCL support)
-    else ifeq ($(shell dpkg -l | grep -q nccl && echo "exists"), exists)
-      $(info ✓ NCCL found, OK to train with multiple GPUs)
-      NVCC_FLAGS += -DMULTI_GPU
-      NVCC_LDLIBS += -lnccl
-    else
-      $(info ✗ NCCL is not found, disabling multi-GPU support)
-      $(info ---> On Linux you can try install NCCL with `sudo apt install libnccl2 libnccl-dev`)
-    endif
-  endif
-endif
-
-# Attempt to find and include OpenMPI on the system
-OPENMPI_DIR ?= /usr/lib/x86_64-linux-gnu/openmpi
-OPENMPI_LIB_PATH = $(OPENMPI_DIR)/lib/
-OPENMPI_INCLUDE_PATH = $(OPENMPI_DIR)/include/
-ifeq ($(NO_USE_MPI), 1)
-  $(info → MPI is manually disabled)
-else ifeq ($(shell [ -d $(OPENMPI_LIB_PATH) ] && [ -d $(OPENMPI_INCLUDE_PATH) ] && echo "exists"), exists)
-  $(info ✓ MPI enabled)
-  NVCC_INCLUDES += -I$(OPENMPI_INCLUDE_PATH)
-  NVCC_LDFLAGS += -L$(OPENMPI_LIB_PATH)
-  NVCC_LDLIBS += -lmpi
-  NVCC_FLAGS += -DUSE_MPI
-else
-  $(info ✗ MPI not found)
-endif
+# NCCL/RCCL: detected above via RCCL_LIB check
+# MPI: detected above via OPENMPI_DIR check
 
 # Precision settings, default to bf16 but ability to override
 PRECISION ?= BF16
@@ -249,12 +225,12 @@ endif
 # Add targets
 TARGETS = train_gpt2 test_gpt2
 
-# Conditional inclusion of CUDA targets
-ifeq ($(NVCC),)
-    $(info ✗ nvcc not found, skipping GPU/CUDA builds)
+# Conditional inclusion of ROCm/HIP targets
+ifeq ($(shell test -x $(HIP_CXX) && echo exists), exists)
+    $(info ✓ amdclang++ found, including ROCm/HIP GPU support)
+    TARGETS += train_gpt2cu test_gpt2cu train_gpt2fp32cu test_gpt2fp32cu
 else
-    $(info ✓ nvcc found, including GPU/CUDA support)
-    TARGETS += train_gpt2cu test_gpt2cu train_gpt2fp32cu test_gpt2fp32cu $(NVCC_CUDNN)
+    $(info ✗ amdclang++ not found at $(HIP_CXX), skipping GPU builds)
 endif
 
 $(info ---------------------------------------------)
@@ -267,23 +243,23 @@ train_gpt2: train_gpt2.c
 test_gpt2: test_gpt2.c
 	$(CC) $(CFLAGS) $(INCLUDES) $(LDFLAGS) $^ $(LDLIBS) $(OUTPUT_FILE)
 
-$(NVCC_CUDNN): llmc/cudnn_att.cpp
-	$(NVCC) -c $(NVCC_FLAGS) $(PFLAGS) $^ $(NVCC_INCLUDES) -o $@
+$(NVCC_CUDNN):
+	@echo cuDNN not used on ROCm
 
-train_gpt2cu: train_gpt2.cu $(NVCC_CUDNN)
-	$(NVCC) $(NVCC_FLAGS) $(PFLAGS) $^ $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
+train_gpt2cu: train_gpt2.cu
+	$(HIP_CXX) $(HIP_FLAGS) $(PFLAGS) -o $@ $< $(HIP_LIBS)
 
 train_gpt2fp32cu: train_gpt2_fp32.cu
-	$(NVCC) $(NVCC_FLAGS) $^ $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
+	$(HIP_CXX) $(HIP_FLAGS) -DENABLE_FP32 -o $@ $< $(HIP_LIBS)
 
-test_gpt2cu: test_gpt2.cu $(NVCC_CUDNN)
-	$(NVCC) $(NVCC_FLAGS) $(PFLAGS) $^ $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
+test_gpt2cu: test_gpt2.cu
+	$(HIP_CXX) $(HIP_FLAGS) $(PFLAGS) -o $@ $< $(HIP_LIBS)
 
 test_gpt2fp32cu: test_gpt2_fp32.cu
-	$(NVCC) $(NVCC_FLAGS) $^ $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS) $(CUDA_OUTPUT_FILE)
+	$(HIP_CXX) $(HIP_FLAGS) -DENABLE_FP32 -o $@ $< $(HIP_LIBS)
 
-profile_gpt2cu: profile_gpt2.cu $(NVCC_CUDNN)
-	$(NVCC) $(NVCC_FLAGS) $(PFLAGS) -lineinfo $^ $(NVCC_LDFLAGS) $(NVCC_INCLUDES) $(NVCC_LDLIBS)  $(CUDA_OUTPUT_FILE)
+profile_gpt2cu: profile_gpt2.cu
+	$(HIP_CXX) $(HIP_FLAGS) $(PFLAGS) -o $@ $< $(HIP_LIBS)
 
 clean:
 	$(REMOVE_FILES) $(TARGETS)
