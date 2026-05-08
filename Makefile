@@ -22,11 +22,13 @@ HIP_LIBS := -L$(ROCM_PATH)/lib \
             -lroctx64 \
             -lroctracer64
 
-# RCCL (optional, for multi-GPU)
-RCCL_LIB := $(shell ls $(ROCM_PATH)/lib/librccl.so 2>/dev/null)
-ifneq ($(RCCL_LIB),)
-  HIP_FLAGS += -DUSE_RCCL -DMULTI_GPU
-  HIP_LIBS  += -lrccl
+# RCCL (optional, for multi-GPU) — disable with NO_MULTI_GPU=1
+ifneq ($(NO_MULTI_GPU), 1)
+  RCCL_LIB := $(shell ls $(ROCM_PATH)/lib/librccl.so 2>/dev/null)
+  ifneq ($(RCCL_LIB),)
+    HIP_FLAGS += -DUSE_RCCL -DMULTI_GPU
+    HIP_LIBS  += -lrccl
+  endif
 endif
 
 # MPI (optional, for multi-GPU)
