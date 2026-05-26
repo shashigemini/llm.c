@@ -1,0 +1,465 @@
+--- ./train_gpt2_fp32.cu.hipified	2026-05-08 11:11:40.140187155 -0400
++++ ./train_gpt2_fp32.cu	2026-05-07 21:22:32.847974982 -0400
+@@ -135,7 +135,7 @@
+     sum = cg::reduce(warp, sum, cg::plus<float>{});
+     float m = sum / C;
+     if(warp.thread_rank() == 0 && mean != nullptr) {
+-        __stcs(mean + idx, m);
++        mean + idx = m;
+     }
+ 
+     // rstd
+@@ -147,7 +147,7 @@
+     sum = cg::reduce(warp, sum, cg::plus<float>{});
+     float s = rsqrtf(sum / C + 1e-5f);
+     if(warp.thread_rank() == 0 && rstd != nullptr) {
+-        __stcs(rstd + idx, s);
++        rstd + idx = s;
+     }
+ 
+     // final normalization and scaling by weight/bias
+@@ -156,8 +156,8 @@
+         // load and store using the .cs "streaming" hint to the compiler,
+         // indicating that this data will not be reused soon, and can be streamed through the caches
+         // this allows the threads to get more cache-hits for the (shared) weight and bias parameters
+-        float n = s * (__ldcs(x+c) - m);
+-        __stcs(o+c, n * weight[c] + bias[c]);
++        float n = s * (x+c - m);
++        o+c = n * weight[c] + bias[c];
+     }
+ }
+ 
+@@ -176,9 +176,9 @@
+         int n = rest / d;
+         int d_ = rest % d;
+         int inp_idx = (b * N * 3 * NH * d) + (n * 3 * NH * d) + (0 * NH * d) + (nh_ * d) + d_;
+-        q[idx] = __ldcs(&inp[inp_idx]);
+-        k[idx] = __ldcs(&inp[inp_idx + NH * d]);
+-        v[idx] = __ldcs(&inp[inp_idx + 2 * (NH * d)]);
++        q[idx] = inp[inp_idx];
++        k[idx] = inp[inp_idx + NH * d];
++        v[idx] = inp[inp_idx + 2 * (NH * d]);
+     }
+ }
+ 
+@@ -213,7 +213,7 @@
+         int n = rest / d;
+         int d_ = rest % d;
+         int other_idx = (b * NH * N * d) + (n * NH * d) + (nh_ * d) + d_;
+-        out[other_idx] = __ldcs(&inp[idx]);
++        out[other_idx] = inp[idx];
+     }
+ }
+ 
+@@ -295,15 +295,15 @@
+     // divide the whole row by the sum
+     for (int i = warp.thread_rank(); i <= own_pos; i += warp.size()) {
+         // recalculation is faster than doing the round-trip through memory.
+-        float ev = expf(inv_temperature * (__ldcs(x + i) - global_maxval));
+-        __stcs(out + idx * T + i, ev * norm);
++        float ev = expf(inv_temperature * (x + i - global_maxval));
++        out + idx * T + i = ev * norm;
+     }
+ }
+ 
+ __global__ void residual_forward_kernel(float* out, float* inp1, float* inp2, int N) {
+     int idx = blockIdx.x * blockDim.x + threadIdx.x;
+     if (idx < N) {
+-        out[idx] = __ldcs(&inp1[idx]) + __ldcs(&inp2[idx]);
++        out[idx] = inp1[idx] + inp2[idx];
+     }
+ }
+ 
+@@ -483,8 +483,8 @@
+         for (int t3 = block.thread_rank(); t3 <= t; t3 += BlockSize) {
+             // don't touch the cache. Some parts will still be here from the previous loop, and
+             // we want to exploit those.
+-            float acc = __ldcs(att_bth + t3) * (__ldcs(datt_bth + t3) - local_sum);
+-            __stcs(dpreatt_bth + t3, scale * acc);
++            float acc = att_bth + t3 * (datt_bth + t3 - local_sum);
++            dpreatt_bth + t3 = scale * acc;
+         }
+     }
+ }
+@@ -597,7 +597,7 @@
+     for (int i = threadIdx.x; i < V; i += blockDim.x) {
+         // this is the 2nd read of logits after the one in prepare_softmax2
+         // this data will never be needed again, so we reduce cache persistence
+-        float v = __ldcs(&logits_vec[i]);
++        float v = logits_vec[i];
+         float prob = expf(v - sp.Offset) * sp.Scale;
+         if (probs != NULL) {
+             probs[idx * P + i] = prob;
+--- ./llmc/layernorm.cuh.hipified	2026-05-08 11:11:48.816965152 -0400
++++ ./llmc/layernorm.cuh	2026-05-07 21:33:58.033793813 -0400
+@@ -39,7 +39,7 @@
+     sum = warpReduceSum(sum);
+     float m = sum / C;
+     if(lane_id == 0 && mean != nullptr) {
+-        __stcs(mean + idx, m);
++        mean[idx] = m;
+     }
+ 
+     // rstd
+@@ -51,7 +51,7 @@
+     sum = warpReduceSum(sum);
+     float s = rsqrtf(sum / C + 1e-5f);
+     if(lane_id == 0 && rstd != nullptr) {
+-        __stcs(rstd + idx, s);
++        rstd[idx] = s;
+     }
+ 
+     // final normalization and scaling by weight/bias
+@@ -60,8 +60,8 @@
+         // load and store using the .cs "streaming" hint to the compiler,
+         // indicating that this data will not be reused soon, and can be streamed through the caches
+         // this allows the threads to get more cache-hits for the (shared) weight and bias parameters
+-        float n = s * ((float)__ldcs(x+c) - m);
+-        __stcs(o+c, (floatX)(n * (float)weight[c] + (float)bias[c]));
++        float n = s * ((float)x[c] - m);
++        o[c] = (floatX)(n * (float)weight[c] + (float)bias[c]);
+     }
+ }
+ 
+@@ -132,11 +132,11 @@
+     }
+     // cache the mean and rstd for the backward pass later
+     if(threadIdx.x == 0 && mean != nullptr) {
+-        __stcs(mean + idx, m);
++        mean[idx] = m;
+     }
+     // store the rstd, no need to cache it
+     if(threadIdx.x == 0 && rstd != nullptr) {
+-        __stcs(rstd + idx, s);
++        rstd[idx] = s;
+     }
+ }
+ 
+--- ./llmc/mfu.h.hipified	2026-05-08 11:11:51.692996797 -0400
++++ ./llmc/mfu.h	2026-05-07 21:33:11.239758978 -0400
+@@ -5,28 +5,14 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#if __has_include(<nvml.h>)
+-#define USE_NVML 1
+-#include <nvml.h>
+-#else
++// NVML not available on ROCm — stubbed out
+ #define USE_NVML 0
+-#endif
+ 
+ // tied to enum PrecisionMode, in a future refactor make them the same
+ #define MFUH_PRECISION_FP32 0
+ #define MFUH_PRECISION_FP16 1
+ #define MFUH_PRECISION_BF16 2
+ 
+-#if USE_NVML
+-inline void nvml_check(nvmlReturn_t status, const char *file, int line) {
+-    if (status != NVML_SUCCESS) {
+-        printf("[NVML ERROR] at file %s:%d:\n%s\n", file, line, nvmlErrorString(status));
+-        exit(EXIT_FAILURE);
+-    }
+-};
+-#define nvmlCheck(err) (nvml_check(err, __FILE__, __LINE__))
+-#endif
+-
+ 
+ typedef struct {
+     float TF_32;       // tensor-core performance 32 bit
+--- ./llmc/cuda_utils.cuh.hipified	2026-05-08 11:11:56.174046102 -0400
++++ ./llmc/cuda_utils.cuh	2026-05-07 21:35:49.260965325 -0400
+@@ -58,7 +58,7 @@
+ // load a Packed128 from an aligned memory address with streaming cache hint
+ template<class ElementType>
+ __device__ Packed128<ElementType> load128cs(const ElementType* address) {
+-    return Packed128<ElementType>{__ldcs(reinterpret_cast<const int4*>(address))};
++    return Packed128<ElementType>{*reinterpret_cast<const int4*>(address)}; // HIP: no cache-streaming hint
+ }
+ // store a Packed128 to an aligned memory address
+ template<class ElementType>
+@@ -68,12 +68,12 @@
+ // store a Packed128 to an aligned memory address with streaming cache hint
+ template<class ElementType>
+ __device__ void store128cs(ElementType* target, Packed128<ElementType> value) {
+-    __stcs(reinterpret_cast<int4*>(target), value.get_bits());
++    *reinterpret_cast<int4*>(target) = value.get_bits(); // HIP: no cache-streaming hint
+ }
+ // store a Packed128 to an aligned memory address while caching in L2 but bypassing L1
+ template<class ElementType>
+ __device__ void store128cg(ElementType* target, Packed128<ElementType> value) {
+-    __stcg(reinterpret_cast<int4*>(target), value.get_bits());
++    *reinterpret_cast<int4*>(target) = value.get_bits(); // HIP: no cache-global hint
+ }
+ 
+ // short-form typedefs
+@@ -97,7 +97,7 @@
+         case DType::FP16:
+             return sizeof(half);
+         case DType::BF16:
+-            return sizeof(hip_bfloat16);
++            return sizeof(__hip_bfloat16);
+         default: // handle or get compiler warning
+             fprintf(stderr, "Unknown datatype\n");
+             exit(EXIT_FAILURE);
+@@ -105,7 +105,7 @@
+ }
+ 
+ DType dtype_of(float* f) { return DType::FP32; }
+-DType dtype_of(hip_bfloat16 * f) { return DType::BF16; }
++DType dtype_of(__hip_bfloat16 * f) { return DType::BF16; }
+ DType dtype_of(half * f) { return DType::FP16; }
+ 
+ 
+@@ -147,14 +147,14 @@
+ // warp-level reduction for summing values
+ __device__ inline float warpReduceSum(float val) {
+     for (int offset = 16; offset > 0; offset /= 2) {
+-        val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
++        val += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, val, offset);
+     }
+     return val;
+ }
+ // warp-level reduction for finding the maximum value
+ __device__ inline float warpReduceMax(float val) {
+     for (int offset = 16; offset > 0; offset /= 2) {
+-        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFF, val, offset));
++        val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFULL, val, offset));
+     }
+     return val;
+ }
+@@ -275,7 +275,7 @@
+     unsigned int float_bits = __float_as_uint(in);
+     unsigned int rounded_bits = float_bits & 0x0000FFFF;
+     float_bits = (rounded_bits > threshold) ? (float_bits | 0xFFFF) : (float_bits  & ~0xFFFF);
+-    *out = __float2bfloat16_rn(__uint_as_float(float_bits));
++    *out = __float2bfloat16(__uint_as_float(float_bits));
+ }
+ __device__ __forceinline__ void stochastic_rounding(float in, half *out, unsigned int random) {
+     *out = (float)in; // todo - implement this...
+--- ./llmc/cublas_common.h.hipified	2026-05-08 11:11:57.956065710 -0400
++++ ./llmc/cublas_common.h	2026-05-07 21:33:18.816598490 -0400
+@@ -7,8 +7,8 @@
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+-#include <hipblas.h>
+-#include <hipblaslt.h>
++#include <hipblas/hipblas.h>
++#include <hipblaslt/hipblaslt.h>
+ 
+ // ----------------------------------------------------------------------------
+ // cuBLAS Precision settings
+--- ./llmc/attention.cuh.hipified	2026-05-08 11:12:02.051110769 -0400
++++ ./llmc/attention.cuh	2026-05-07 21:34:10.949537974 -0400
+@@ -28,9 +28,9 @@
+     int n = rest / d;
+     int d_ = rest % d;
+     int inp_idx = (b * N * 3 * NH * d) + (n * 3 * NH * d) + (0 * NH * d) + (nh_ * d) + d_;
+-    q[idx] = __ldcs(&inp[inp_idx]);
+-    k[idx] = __ldcs(&inp[inp_idx + NH * d]);
+-    v[idx] = __ldcs(&inp[inp_idx + 2 * (NH * d)]);
++    q[idx] = inp[inp_idx];
++    k[idx] = inp[inp_idx + NH * d];
++    v[idx] = inp[inp_idx + 2 * (NH * d)];
+ }
+ 
+ __global__ void permute_kernel_backward(floatX* dinp,
+@@ -66,7 +66,7 @@
+     int n = rest / d;
+     int d_ = rest % d;
+     int other_idx = (b * NH * N * d) + (n * NH * d) + (nh_ * d) + d_;
+-    out[other_idx] = __ldcs(&inp[idx]);
++    out[other_idx] = inp[idx];
+ }
+ 
+ __global__ void unpermute_kernel_backward(floatX* dinp, const floatX *dout, int B, int N, int NH, int d) {
+@@ -145,8 +145,8 @@
+     // divide the whole row by the sum
+     for (int i = lane_id; i <= own_pos; i += WARP_SIZE) {
+         // recalculation is faster than doing the round-trip through memory.
+-        float ev = expf(inv_temperature * ((float)__ldcs(x + i) - global_maxval));
+-        __stcs(out + idx * T + i, (floatX)(ev * norm));
++        float ev = expf(inv_temperature * ((float)x[i] - global_maxval));
++        out[idx * T + i] = (floatX)(ev * norm);
+     }
+ }
+ 
+@@ -180,11 +180,11 @@
+             // don't touch the cache. Some parts will still be here from the previous loop, and
+             // we want to exploit those.
+             if(t3 <= t) {
+-                float acc = (float) __ldcs(att_bth + t3) * ((float) __ldcs(datt_bth + t3) - local_sum);
+-                __stcs(dpreatt_bth + t3, (floatX) (scale * acc));
++                float acc = (float)att_bth[t3] * ((float)datt_bth[t3] - local_sum);
++                dpreatt_bth[t3] = (floatX)(scale * acc);
+             } else {
+                 // explicitly set non-causal elements to zero
+-                __stcs(dpreatt_bth + t3, (floatX)0.f);
++                dpreatt_bth[t3] = (floatX)0.f;
+             }
+         }
+     }
+--- ./llmc/fused_classifier.cuh.hipified	2026-05-08 11:12:03.838130432 -0400
++++ ./llmc/fused_classifier.cuh	2026-05-07 21:34:24.580272699 -0400
+@@ -125,7 +125,7 @@
+         float indicator = (i == ix) ? 1.0f : 0.0f;
+         float dlogit = (prob - indicator) * dloss;
+         if (WriteDLogits){
+-            __stcs(logits + idx * P + i, (floatX)dlogit);
++            logits[idx * P + i] = (floatX)dlogit;
+         }
+         if (WriteProbs) {
+             probs[idx * P + i] = (floatX)prob;
+--- ./llmc/zero.cuh.hipified	2026-05-08 11:12:10.808207126 -0400
++++ ./llmc/zero.cuh	2026-05-07 21:35:12.612374747 -0400
+@@ -12,7 +12,7 @@
+ #include <stddef.h>
+ 
+ #ifdef MULTI_GPU
+-#include <nccl.h>
++#include <rccl/rccl.h>
+ #ifdef USE_MPI
+ #include <mpi.h>
+ #endif
+@@ -449,9 +449,8 @@
+     ncclCheck(ncclCommInitRank(&result.nccl_comm, result.num_processes, nccl_id, result.process_rank));
+     cudaCheck(hipStreamCreate(&result.nccl_stream));
+     // event without timing for maximum performance
+-    cudaCheck(hipEventCreate(&result.compute_nccl_sync, hipEventDisableTiming));
+-    nvtxNameCudaStreamA(result.nccl_stream, "nccl stream");
+-    nvtxNameCudaEventA(result.compute_nccl_sync, "nccl compute sync");
++    cudaCheck(hipEventCreateWithFlags(&result.compute_nccl_sync, hipEventDisableTiming));
++    // nvtxNameCudaStreamA/nvtxNameCudaEventA have no roctx equivalent — removed
+     cudaCheck(hipMallocManaged(&result.unified_buffer, sizeof(float)));
+     return result;
+ #else
+--- ./llmc/matmul.cuh.hipified	2026-05-08 11:12:16.990275150 -0400
++++ ./llmc/matmul.cuh	2026-05-07 21:35:49.261230216 -0400
+@@ -54,8 +54,8 @@
+     // reduce within-warp results
+     for (int k = 0; k < x128::size; k++) {
+         float v = accumulators[k];
+-        v += __shfl_down_sync(0xffffffff, v, 1, 4);
+-        v += __shfl_down_sync(0xffffffff, v, 2, 4);
++        v += __shfl_down_sync(0xffffffffffffffffULL, v, 1, 4);
++        v += __shfl_down_sync(0xffffffffffffffffULL, v, 2, 4);
+         if(warp_d == 0) {
+             sub_results[k][block_d][warp_c] = v;
+         }
+@@ -67,8 +67,8 @@
+         float a = 0.f;
+         for (int r = warp_d; r < blockDim.z; r += bdx) {
+             float v = sub_results[k][r][warp_c];
+-            v += __shfl_down_sync(0xffffffff, v, 1, 4);
+-            v += __shfl_down_sync(0xffffffff, v, 2, 4);
++            v += __shfl_down_sync(0xffffffffffffffffULL, v, 1, 4);
++            v += __shfl_down_sync(0xffffffffffffffffULL, v, 2, 4);
+             a += v;
+         }
+         if(warp_d == 0 && global_oc < OC) {
+@@ -198,9 +198,9 @@
+         cublasCheck(hipblasLtMatmulDescSetAttribute(operationDesc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+     }
+ 
+-    // set scale type to FP32 (needs to be FP16 if and only if using HIPBLAS_COMPUTE_16F, so it's FP32 even for FP8!)
+-    hipDataType scale_type = HIP_R_32F;
+-    cublasCheck(hipblasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
++    // set scale type to FP32 (hipBLASLt: controlled by compute type HIPBLAS_COMPUTE_32F, no separate attr needed)
++    // hipDataType scale_type = HIP_R_32F;
++    // cublasCheck(hipblasLtMatmulDescSetAttribute(operationDesc, HIPBLASLT_MATMUL_DESC_SCALE_TYPE, &scale_type, sizeof(scale_type)));
+ 
+     // find a suitable algorithm (cached internally so shouldn't take much CPU time in practice)
+     hipblasLtMatmulAlgoGetHeuristic(cublaslt_handle, operationDesc, ALayout, BLayout, CLayout, DLayout,
+--- ./llmc/cuda_common.h.hipified	2026-05-08 11:12:19.485172555 -0400
++++ ./llmc/cuda_common.h	2026-05-07 21:30:58.624864551 -0400
+@@ -11,8 +11,7 @@
+ #include <string>
+ #include <type_traits>      // std::bool_constant
+ #include <hip/hip_runtime.h>
+-#include <nvtx3/nvToolsExt.h>
+-#include <nvtx3/nvToolsExtCudaRt.h>
++#include <roctracer/roctx.h>
+ #include <hip/hip_runtime_api.h>
+ #include <hip/hip_bf16.h>
+ #include <hip/hip_fp16.h>
+@@ -33,7 +32,7 @@
+ 
+ // try to make sure that 2 blocks fit on A100/H100 to maximise latency tolerance
+ // this needs to be defines rather than queried to be used for __launch_bounds__
+-#if __CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 900
++#if __HIP_DEVICE_COMPILE__ && (defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__))
+ #define MAX_1024_THREADS_BLOCKS 2
+ #else
+ #define MAX_1024_THREADS_BLOCKS 1
+@@ -99,28 +98,19 @@
+ // our own versions if none already exist, otherwise the compiler will complain.
+ // If not, you easily get "no viable overload" (for sm52) and "function already exists" (sm_80)
+ 
+-#if defined(ENABLE_BF16) && (__CUDACC_VER_MAJOR__ < 12) && !((__CUDA_ARCH__ >= 800) || !defined(__CUDA_ARCH__))
+-__device__ floatX __ldcs(const floatX* address) {
+-    unsigned short bf = __ldcs(reinterpret_cast<const unsigned short*>(address));
+-    return __hip_bfloat16_raw{bf};
+-}
+-
+-__device__ void __stcs(floatX* address, floatX value) {
+-    __stcs(reinterpret_cast<unsigned short*>(address), ((__hip_bfloat16_raw)value).x);
+-}
+-#endif
++// HIP: __ldcs and __stcs are not available; load128cs/store128cs use regular loads/stores (see cuda_utils.cuh)
+ 
+ // ----------------------------------------------------------------------------
+ // Profiler utils
+ 
+ class NvtxRange {
+  public:
+-    NvtxRange(const char* s) { nvtxRangePush(s); }
++    NvtxRange(const char* s) { roctxRangePush(s); }
+     NvtxRange(const std::string& base_str, int number) {
+         std::string range_string = base_str + " " + std::to_string(number);
+-        nvtxRangePush(range_string.c_str());
++        roctxRangePush(range_string.c_str());
+     }
+-    ~NvtxRange() { nvtxRangePop(); }
++    ~NvtxRange() { roctxRangePop(); }
+ };
+ #define NVTX_RANGE_FN() NvtxRange nvtx_range(__FUNCTION__)
+ 
+--- ./train_gpt2.cu.hipified	2026-05-08 11:12:43.296779929 -0400
++++ ./train_gpt2.cu	2026-05-07 21:56:05.341974254 -0400
+@@ -1209,7 +1209,7 @@
+ 
+     // set up the cuda streams. atm everything is on the single main stream
+     cudaCheck(hipStreamCreate(&main_stream));
+-    nvtxNameCudaStreamA(main_stream, "main stream");
++    // nvtxNameCudaStreamA has no roctx equivalent \u2014 removed
+ 
+     // set up cuBLAS and cuBLASLt
+     cublasCheck(hipblasLtCreate(&cublaslt_handle));
+@@ -1519,7 +1519,7 @@
+         else if (argv[i][1] == 'h' && argv[i][2] == 'm') { hellaswag_max_batches = atoi(argv[i+1]); }
+         else if (argv[i][1] == 'h') { hellaswag_eval = atoi(argv[i+1]); }
+         else if (argv[i][1] == 'k') { lr_scheduler_type = argv[i+1]; }
+-        else if (argv[i][1] == 'p' && argv[i][2] == 'i') { strcpy(nccl_init_method, argv[i+1]); }
++        else if (argv[i][1] == 'p' && argv[i][2] == 'm') { strcpy(nccl_init_method, argv[i+1]); }
+         else if (argv[i][1] == 'p' && argv[i][2] == 'f') { strcpy(fs_path, argv[i+1]); }
+         else if (argv[i][1] == 'p' && argv[i][2] == 's') { strcpy(server_ip, argv[i+1]); }
+         else if (argv[i][1] == 'p' && argv[i][2] == 'n') { num_processes = atoi(argv[i+1]); }
+@@ -1742,7 +1742,7 @@
+     hipEvent_t start, end;
+     cudaCheck(hipEventCreate(&start));
+     cudaCheck(hipEventCreate(&end));
+-    cudaCheck(hipProfilerStart());
++    roctxRangePush("training_loop"); // roctx replaces hipProfilerStart
+     double total_sum_iteration_time_s = 0.0;
+     float ema_tokens_per_second = 0.0f;
+     for (; step <= train_num_batches; step++) {
+@@ -2028,7 +2028,7 @@
+         logger_log_train(&logger, step, model.mean_loss, step_learning_rate, grad_norm);
+ 
+         // disable the profiler after 3 steps of optimization
+-        if (step == 3) { hipProfilerStop(); }
++        if (step == 3) { roctxRangePop(); } // roctx replaces hipProfilerStop
+     }
+     // add a total average, for optimizations that are only mild improvements (excluding 1st batch as warmup)
+     printf0("total average iteration time: %f ms\n", total_sum_iteration_time_s / (train_num_batches-1) * 1000);

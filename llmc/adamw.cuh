@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 AdamW kernel
 */

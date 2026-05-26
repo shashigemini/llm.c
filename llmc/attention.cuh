@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 Attention, as a fallback when we do not use the Flash Attention from cuDNN
 */

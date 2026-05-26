@@ -1,10 +1,10 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 Global norm, used in gradient clipping
 */
 #include <assert.h>
 #include <stddef.h>
-#include <hip/hip_runtime_api.h>
+#include "cuda_common.h"
 // llmc internal imports
 #include "cuda_common.h"
 #include "cuda_utils.cuh"

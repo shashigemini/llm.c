@@ -231,8 +231,27 @@ TARGETS = train_gpt2 test_gpt2
 ifeq ($(shell test -x $(HIP_CXX) && echo exists), exists)
     $(info ✓ amdclang++ found, including ROCm/HIP GPU support)
     TARGETS += train_gpt2cu test_gpt2cu train_gpt2fp32cu test_gpt2fp32cu
+else ifeq ($(shell which nvcc >/dev/null 2>&1 && echo exists), exists)
+    $(info ✓ nvcc found, including NVIDIA CUDA GPU support)
+    TARGETS += train_gpt2cu test_gpt2cu train_gpt2fp32cu test_gpt2fp32cu
+    HIP_CXX = nvcc
+    # GPU arch for the CUDA nodes — Quadro M1200 is GM107 (compute capability 5.0).
+    # Override with `make CUDA_ARCH=sm_XX` for other GPUs.
+    CUDA_ARCH ?= sm_50
+    HIP_FLAGS = -O3 --use_fast_math -std=c++17 -arch=$(CUDA_ARCH)
+    HIP_LIBS = -lcublas -lcublasLt
+    ifneq ($(NO_MULTI_GPU), 1)
+      HIP_FLAGS += -DUSE_RCCL -DMULTI_GPU
+      HIP_LIBS  += -lnccl
+    endif
+    ifneq ($(NO_USE_MPI), 1)
+      ifeq ($(shell [ -d $(OPENMPI_LIB_PATH) ] && [ -d $(OPENMPI_INCLUDE_PATH) ] && echo exists), exists)
+        HIP_FLAGS += -DUSE_MPI -I$(OPENMPI_INCLUDE_PATH)
+        HIP_LIBS  += -L$(OPENMPI_LIB_PATH) -lmpi
+      endif
+    endif
 else
-    $(info ✗ amdclang++ not found at $(HIP_CXX), skipping GPU builds)
+    $(info ✗ Neither amdclang++ nor nvcc found, skipping GPU builds)
 endif
 
 $(info ---------------------------------------------)

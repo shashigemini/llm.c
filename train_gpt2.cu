@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "llmc/cuda_common.h"
 /*
 GPT-2 Transformer Neural Net training loop. See README.md for usage.
 */
@@ -171,7 +171,7 @@ void* malloc_and_point_parameters(ParameterTensors* params, size_t* param_elemen
     }
     // malloc all parameters all at once on the device
     void* params_memory;
-    cudaCheck(hipMalloc((void**)&params_memory, num_parameters_bytes));
+    cudaCheck(hipMallocManaged((void**)&params_memory, num_parameters_bytes));
     // assign all the tensors their place in the array
     floatX** ptrs[] = {
         &params->wte, &params->wpe, &params->ln1w, &params->ln1b, &params->qkvw, &params->qkvb,
@@ -281,7 +281,7 @@ void* malloc_and_point_activations(TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS]
     printf0("allocating %d MiB for activations\n", (int)round(bytes / (1024 * 1024)));
 
     void* acts_memory;
-    cudaCheck(hipMalloc((void**)&acts_memory, bytes));
+    cudaCheck(hipMallocManaged((void**)&acts_memory, bytes));
 
     // hipMalloc does not guarantee initial memory values so we memset the allocation here
     // this matters because e.g. non-cuDNN attention assumes the attention buffer is zeroed
@@ -396,9 +396,9 @@ void gpt2_allocate_state(GPT2 *model, int B, int T) {
     fill_in_activation_sizes(&model->acts, model->acts_specs, B, T, model->config, model->recompute);
     model->acts_memory = malloc_and_point_activations(model->acts_specs);
     // also create memory for caching inputs and targets
-    cudaCheck(hipMalloc((void**)&model->inputs, B * T * sizeof(int)));
-    cudaCheck(hipMalloc((void**)&model->targets, B * T * sizeof(int)));
-    cudaCheck(hipMalloc(((void**)&model->accumulated_mean_loss), sizeof(float)));
+    cudaCheck(hipMallocManaged((void**)&model->inputs, B * T * sizeof(int)));
+    cudaCheck(hipMallocManaged((void**)&model->targets, B * T * sizeof(int)));
+    cudaCheck(hipMallocManaged(((void**)&model->accumulated_mean_loss), sizeof(float)));
     cudaCheck(hipHostMalloc((void**)&model->cpu_losses, B * T * sizeof(float)));
 
     // initialise cpu scratch buffers for encoder backward
@@ -982,7 +982,16 @@ void gpt2_backward_and_reduce(GPT2 *model, int* inputs, const int* targets, int 
         // reduce loss across GPUs to a single, final float across all microsteps and GPUs
         #if MULTI_GPU
         syncCheck(multi_gpu_config.process_rank);
+#ifdef USE_MPI
+        float cpu_loss;
+        cudaCheck(hipMemcpy(&cpu_loss, model->accumulated_mean_loss, sizeof(float), hipMemcpyDeviceToHost));
+        float cpu_loss_reduced;
+        mpiCheck(MPI_Allreduce(&cpu_loss, &cpu_loss_reduced, 1, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD));
+        cpu_loss_reduced /= multi_gpu_config.num_processes;
+        cudaCheck(hipMemcpy(model->accumulated_mean_loss, &cpu_loss_reduced, sizeof(float), hipMemcpyHostToDevice));
+#else
         ncclCheck(ncclAllReduce(model->accumulated_mean_loss, model->accumulated_mean_loss, sizeof(float), ncclFloat, ncclAvg, multi_gpu_config.nccl_comm, main_stream));
+#endif
         syncCheck(multi_gpu_config.process_rank);
         #endif
         cudaCheck(hipMemcpyAsync(&model->mean_loss, model->accumulated_mean_loss, sizeof(float), hipMemcpyDeviceToHost, main_stream));
@@ -1047,7 +1056,15 @@ float gpt2_calculate_grad_norm(GPT2 *model, MultiGpuConfig* multi_gpu_config) {
         global_sum_deterministic(grad_norm_squared, grad_norm_squared, max_num_block_sums, main_stream);
 #if MULTI_GPU
         // further sum the (partial) squared norm across all GPUs
+#ifdef USE_MPI
+        float cpu_norm;
+        cudaCheck(hipMemcpy(&cpu_norm, grad_norm_squared, sizeof(float), hipMemcpyDeviceToHost));
+        float cpu_norm_reduced;
+        mpiCheck(MPI_Allreduce(&cpu_norm, &cpu_norm_reduced, 1, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD));
+        cudaCheck(hipMemcpy(grad_norm_squared, &cpu_norm_reduced, sizeof(float), hipMemcpyHostToDevice));
+#else
         ncclCheck(ncclAllReduce(grad_norm_squared, grad_norm_squared, sizeof(float), ncclFloat, ncclSum, multi_gpu_config->nccl_comm, main_stream));
+#endif
 #endif
     } else {
         // in regular DDP, backward has averaged the gradients across all GPUs
@@ -1135,6 +1152,19 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
 
         if (multi_gpu_config->zero_stage == 1) {
 #if MULTI_GPU
+#ifdef USE_MPI
+            for(int l = 0; l < num_layers; ++l) {
+                floatX* cpu_send_buf = (floatX*)malloc(shard.size * sizeof(floatX));
+                cudaCheck(hipMemcpy(cpu_send_buf, param_ptr + l * tensor.size, shard.size * sizeof(floatX), hipMemcpyDeviceToHost));
+                
+                floatX* cpu_recv_buf = (floatX*)malloc(multi_gpu_config->num_processes * shard.size * sizeof(floatX));
+                mpiCheck(MPI_Allgather(cpu_send_buf, shard.size, MPI_FLOATX, cpu_recv_buf, shard.size, MPI_FLOATX, MPI_COMM_WORLD));
+                
+                cudaCheck(hipMemcpy((floatX*) model->params_memory + tensor.offset + l * tensor.size, cpu_recv_buf, multi_gpu_config->num_processes * shard.size * sizeof(floatX), hipMemcpyHostToDevice));
+                free(cpu_send_buf);
+                free(cpu_recv_buf);
+            }
+#else
             ncclCheck(ncclGroupStart());
             for(int l = 0; l < num_layers; ++l) {
                 // gather updated shards of model->params_memory from each process
@@ -1144,6 +1174,7 @@ void gpt2_update(GPT2 *model, float learning_rate, float beta1, float beta2, flo
                                         multi_gpu_config->nccl_comm, multi_gpu_config->nccl_stream));
             }
             ncclCheck(ncclGroupEnd());
+#endif
 #endif
         }
     }
@@ -1213,7 +1244,7 @@ void common_start(bool override_enable_tf32 = true, bool print_device_info = tru
 
     // set up cuBLAS and cuBLASLt
     cublasCheck(hipblasLtCreate(&cublaslt_handle));
-    cudaCheck(hipMalloc(&cublaslt_workspace, cublaslt_workspace_size));
+    cudaCheck(hipMallocManaged(&cublaslt_workspace, cublaslt_workspace_size));
 
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
     bool enable_tf32 = PRECISION_MODE == PRECISION_FP32 && deviceProp.major >= 8 && override_enable_tf32;

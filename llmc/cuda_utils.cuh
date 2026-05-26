@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 // Utilities for use in __device__ code
 
 #ifndef CUDA_UTILS_CUH
@@ -212,18 +212,10 @@ void global_sum_deterministic(float* result, const Float* values, int count, hip
 // allocate memory, preferrably on the device
 // returns a status code. 0 = OK, 1 = fell back to managed memory
 int cudaMallocConditionallyManaged(void** out, size_t bytes, const char *file, int line) {
-    // try to allocate
-    hipError_t err = hipMalloc(out, bytes);
-    if(err == hipErrorOutOfMemory) {
-        // if we OOM, fallback to a managed allocation. slower but at least won't crash.
-        hipGetLastError(); // reset the error before the next API call
-        cudaCheck_(hipMallocManaged(out, bytes), file, line);
-        cudaCheck_(hipMemAdvise(*out, bytes, hipMemAdviseSetPreferredLocation, hipCpuDeviceId), file, line);
-        return 1;
-    } else {
-        cudaCheck_(err, file, line);
-        return 0;
-    }
+    // APU/Unified Memory: always use hipMallocManaged to keep VRAM free for RCCL internal buffers
+    (void)hipGetLastError(); // reset any prior error
+    cudaCheck_(hipMallocManaged(out, bytes), file, line);
+    return 1;
 }
 
 #define cudaMallocConditionallyManaged(out, bytes)\

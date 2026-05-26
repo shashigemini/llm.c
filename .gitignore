@@ -34,3 +34,6 @@ dev/cuda/global_norm
 # log files
 *.log
 train_gpt2cu.80s*
+
+*.hipified
+*.prehip

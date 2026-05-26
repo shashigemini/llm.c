@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 #ifndef MFU_H
 #define MFU_H
 
@@ -224,8 +224,14 @@ GPUUtilInfo get_gpu_utilization_info() {
 }
 #else
 GPUUtilInfo get_gpu_utilization_info() {
-    fprintf(stderr, "Error: Compiled without nvml support. Cannot perform additional GPU state tracking.");
-    exit(EXIT_FAILURE);
+    static bool warned = false;
+    if (!warned) {
+        fprintf(stderr, "Warning: Compiled without nvml support. Cannot perform additional GPU state tracking.\n");
+        warned = true;
+    }
+    GPUUtilInfo info = {0};
+    info.throttle_reason = "unknown";
+    return info;
 }
 #endif
 #endif // MFU_H

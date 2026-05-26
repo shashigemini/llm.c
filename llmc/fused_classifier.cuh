@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 Fused Classifier:
 - Forwards the Cross Entropy Loss

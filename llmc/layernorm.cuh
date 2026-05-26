@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 LayerNorm CUDA kernel, and also Residual, because sometimes they are fused
 

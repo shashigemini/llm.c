@@ -1,4 +1,3 @@
-#include "hip/hip_runtime.h"
 /*
 Common utilities for CUDA code.
 */
@@ -10,11 +9,122 @@ Common utilities for CUDA code.
 #include <math.h>
 #include <string>
 #include <type_traits>      // std::bool_constant
+
+#if defined(__HIP_PLATFORM_AMD__)
 #include <hip/hip_runtime.h>
 #include <roctracer/roctx.h>
 #include <hip/hip_runtime_api.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
+#define nvtxRangePush roctxRangePush
+#define nvtxRangePop roctxRangePop
+#else
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#ifdef USE_NVTX
+#include <nvtx3/nvToolsExt.h>
+#else
+#define nvtxRangePush(a)
+#define nvtxRangePop()
+#endif
+
+#define hipError_t cudaError_t
+#define hipSuccess cudaSuccess
+#define hipMallocManaged cudaMallocManaged
+#define hipMalloc cudaMalloc
+#define hipGetErrorString cudaGetErrorString
+#define hipGetLastError cudaGetLastError
+#define hipFree cudaFree
+#define hipStream_t cudaStream_t
+#define hipStreamCreate cudaStreamCreate
+#define hipEvent_t cudaEvent_t
+#define hipEventCreate cudaEventCreate
+#define hipEventCreateWithFlags cudaEventCreateWithFlags
+#define hipEventDisableTiming cudaEventDisableTiming
+#define hipEventRecord cudaEventRecord
+#define hipEventSynchronize cudaEventSynchronize
+#define hipEventElapsedTime cudaEventElapsedTime
+#define hipEventDestroy cudaEventDestroy
+#define hipStreamDestroy cudaStreamDestroy
+#define hipHostMalloc cudaMallocHost
+#define hipHostMallocWriteCombined cudaHostAllocWriteCombined
+#define hipMemcpyAsync cudaMemcpyAsync
+#define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
+#define hipMemcpyHostToDevice cudaMemcpyHostToDevice
+#define hipMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
+#define hipMemcpy cudaMemcpy
+#define hipStreamSynchronize cudaStreamSynchronize
+#define hipHostFree cudaFreeHost
+#define hipDeviceProp_t cudaDeviceProp
+#define hipGetDeviceCount cudaGetDeviceCount
+#define hipMemset cudaMemset
+#define hipMemsetAsync cudaMemsetAsync
+#define hipMemGetInfo cudaMemGetInfo
+#define hipFuncAttributeMaxDynamicSharedMemorySize cudaFuncAttributeMaxDynamicSharedMemorySize
+#define hipFuncSetAttribute cudaFuncSetAttribute
+#define hipStreamWaitEvent cudaStreamWaitEvent
+#define hipDataType cudaDataType
+#define roctxRangePush nvtxRangePush
+#define roctxRangePop nvtxRangePop
+#define hipGetDeviceProperties cudaGetDeviceProperties
+#define hipSetDevice cudaSetDevice
+#define hipDeviceSynchronize cudaDeviceSynchronize
+#define __hip_bfloat16 __nv_bfloat16
+#define __hip_bfloat162float __bfloat162float
+#define __float2bfloat16 __float2bfloat16
+
+#define HIPBLAS_COMPUTE_16F CUBLAS_COMPUTE_16F
+#define HIPBLAS_COMPUTE_32F CUBLAS_COMPUTE_32F
+#define HIPBLAS_COMPUTE_32F_FAST_TF32 CUBLAS_COMPUTE_32F_FAST_TF32
+#define hipblasComputeType_t cublasComputeType_t
+#define hipblasGemmStridedBatchedEx cublasGemmStridedBatchedEx
+#define hipblasLtCreate cublasLtCreate
+#define hipblasLtDestroy cublasLtDestroy
+#define HIPBLASLT_EPILOGUE_BGRADB CUBLASLT_EPILOGUE_BGRADB
+#define HIPBLASLT_EPILOGUE_BIAS CUBLASLT_EPILOGUE_BIAS
+#define HIPBLASLT_EPILOGUE_DEFAULT CUBLASLT_EPILOGUE_DEFAULT
+#define HIPBLASLT_EPILOGUE_DGELU CUBLASLT_EPILOGUE_DGELU
+#define HIPBLASLT_EPILOGUE_GELU_AUX CUBLASLT_EPILOGUE_GELU_AUX
+#define HIPBLASLT_EPILOGUE_GELU_AUX_BIAS CUBLASLT_EPILOGUE_GELU_AUX_BIAS
+#define hipblasLtEpilogue_t cublasLtEpilogue_t
+#define hipblasLtHandle_t cublasLtHandle_t
+#define hipblasLtMatmul cublasLtMatmul
+#define hipblasLtMatmulAlgoGetHeuristic cublasLtMatmulAlgoGetHeuristic
+#define HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE
+#define HIPBLASLT_MATMUL_DESC_BIAS_POINTER CUBLASLT_MATMUL_DESC_BIAS_POINTER
+#define hipblasLtMatmulDescCreate cublasLtMatmulDescCreate
+#define hipblasLtMatmulDescDestroy cublasLtMatmulDescDestroy
+#define HIPBLASLT_MATMUL_DESC_EPILOGUE CUBLASLT_MATMUL_DESC_EPILOGUE
+#define HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD
+#define HIPBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER
+#define HIPBLASLT_MATMUL_DESC_SCALE_TYPE CUBLASLT_MATMUL_DESC_SCALE_TYPE
+#define hipblasLtMatmulDescSetAttribute cublasLtMatmulDescSetAttribute
+#define hipblasLtMatmulDesc_t cublasLtMatmulDesc_t
+#define HIPBLASLT_MATMUL_DESC_TRANSA CUBLASLT_MATMUL_DESC_TRANSA
+#define HIPBLASLT_MATMUL_DESC_TRANSB CUBLASLT_MATMUL_DESC_TRANSB
+#define hipblasLtMatmulHeuristicResult_t cublasLtMatmulHeuristicResult_t
+#define hipblasLtMatmulPreferenceCreate cublasLtMatmulPreferenceCreate
+#define hipblasLtMatmulPreferenceDestroy cublasLtMatmulPreferenceDestroy
+#define hipblasLtMatmulPreferenceSetAttribute cublasLtMatmulPreferenceSetAttribute
+#define hipblasLtMatmulPreference_t cublasLtMatmulPreference_t
+#define HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+#define HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT
+#define hipblasLtMatrixLayoutCreate cublasLtMatrixLayoutCreate
+#define hipblasLtMatrixLayoutDestroy cublasLtMatrixLayoutDestroy
+#define hipblasLtMatrixLayoutSetAttribute cublasLtMatrixLayoutSetAttribute
+#define HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET
+#define hipblasLtMatrixLayout_t cublasLtMatrixLayout_t
+#define hipblasOperation_t cublasOperation_t
+#define HIPBLAS_OP_N CUBLAS_OP_N
+#define HIPBLAS_OP_T CUBLAS_OP_T
+#define HIPBLAS_STATUS_SUCCESS CUBLAS_STATUS_SUCCESS
+#define hipblasStatus_t cublasStatus_t
+#define HIP_R_16BF CUDA_R_16BF
+#define HIP_R_16F CUDA_R_16F
+#define HIP_R_32F CUDA_R_32F
+
+#endif
 
 #include "utils.h"
 

@@ -5,14 +5,18 @@ Utilities for ZeRO sharding
 #ifndef LLMC_ZERO_CUH
 #define LLMC_ZERO_CUH
 
-#include <hip/hip_runtime_api.h>
+#include "cuda_common.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <stddef.h>
 
 #ifdef MULTI_GPU
+#if defined(__HIP_PLATFORM_AMD__)
 #include <rccl/rccl.h>
+#else
+#include <nccl.h>
+#endif
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
@@ -31,6 +35,16 @@ const ncclDataType_t ncclFloatX = ncclFloat;
 const ncclDataType_t ncclFloatX = ncclHalf;
 #else // Default to bfloat16
 const ncclDataType_t ncclFloatX = ncclBfloat16;
+#endif
+
+#ifdef USE_MPI
+#if defined(ENABLE_FP32)
+#define MPI_FLOATX MPI_FLOAT
+#elif defined(ENABLE_FP16)
+#error "FP16 MPI collectives not implemented"
+#else // Default to bfloat16
+#error "BF16 MPI collectives not implemented"
+#endif
 #endif
 
 void nccl_check(ncclResult_t status, const char *file, int line) {
@@ -123,7 +137,7 @@ ncclUniqueId get_nccl_id_via_tcp_windows(MultiGpuConfig* result, const char* ser
         ncclCheck(ncclGetUniqueId(&nccl_id));
 
         int MAX_CLIENTS = result->num_processes - 1;
-        SOCKET client_sockets[MAX_CLIENTS];
+        SOCKET* client_sockets = (SOCKET*)malloc(MAX_CLIENTS * sizeof(SOCKET));
         int num_clients = 0;
         SOCKET server_socket, new_socket;
         struct sockaddr_in address;
@@ -175,6 +189,7 @@ ncclUniqueId get_nccl_id_via_tcp_windows(MultiGpuConfig* result, const char* ser
         printf("NCCL ID sent to all clients\n");
 
         closesocketCheck(server_socket);
+        free(client_sockets);
     } else {
         int num_connection_attempts = 5;
         int time_to_sleep = 2;
@@ -234,7 +249,7 @@ ncclUniqueId get_nccl_id_via_tcp(MultiGpuConfig* result, const char* server_ip) 
         ncclCheck(ncclGetUniqueId(&nccl_id));
 
         int MAX_CLIENTS = result->num_processes - 1;
-        int client_sockets[MAX_CLIENTS];
+        int* client_sockets = (int*)malloc(MAX_CLIENTS * sizeof(int));
         int num_clients = 0;
         int server_socket, new_socket;
         struct sockaddr_in address;
@@ -289,6 +304,7 @@ ncclUniqueId get_nccl_id_via_tcp(MultiGpuConfig* result, const char* server_ip) 
         printf("NCCL ID sent to all clients\n");
 
         scloseCheck(server_socket);
+        free(client_sockets);
     } else {
         int num_connection_attempts = 5;
         int time_to_sleep = 2;
@@ -411,7 +427,6 @@ int multi_gpu_get_local_device_idx(int process_rank, int num_processes) {
 MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gpus_per_node, char* server_ip, char* fs_path, char* init_method) {
 #ifdef MULTI_GPU
     MultiGpuConfig result;
-    ncclUniqueId nccl_id;
     // Get nccl_id using MPI, TCP, or FS (file system synchronization) methods
     // On newer slurm versions (slurm-wlm package) PMIx is disabled so we can not use MPI for NCCL init in multi node setup
     if (strcmp(init_method, "mpi") == 0) {
@@ -420,15 +435,16 @@ MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gp
         mpiCheck(MPI_Comm_rank(MPI_COMM_WORLD, &result.process_rank));
         mpiCheck(MPI_Comm_size(MPI_COMM_WORLD, &result.num_processes));
         result.local_device_idx = multi_gpu_get_local_device_idx(result.process_rank, result.num_processes);
-        if (result.process_rank == 0) {
-            ncclCheck(ncclGetUniqueId(&nccl_id));
-        }
-        mpiCheck(MPI_Bcast(&nccl_id, sizeof(nccl_id), MPI_BYTE, 0, MPI_COMM_WORLD));
+        // In pure-MPI mode we skip NCCL/RCCL entirely — cross-vendor (NCCL vs RCCL) communicators
+        // are binary-incompatible and will crash on heterogeneous clusters. All collectives go
+        // through MPI_Allreduce in multi_gpu_async_reduce_gradient (see #ifdef USE_MPI there).
+        result.nccl_comm = nullptr;
         #else
         printf("MPI support is disabled. Please enable MPI support to use MPI-based NCCL-init method.\n");
         exit(EXIT_FAILURE);
         #endif
     } else {
+        ncclUniqueId nccl_id;
         result.process_rank = process_rank;
         result.num_processes = num_processes;
         result.local_device_idx = process_rank % gpus_per_node;
@@ -444,9 +460,13 @@ MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gp
             printf("Invalid NCCL-init method\n");
             exit(EXIT_FAILURE);
         }
+        cudaCheck(hipSetDevice(result.local_device_idx));
+        ncclCheck(ncclCommInitRank(&result.nccl_comm, result.num_processes, nccl_id, result.process_rank));
+    }
+    if (strcmp(init_method, "mpi") != 0) {
+        // nccl_stream/event/buffer only needed when NCCL is active
     }
     cudaCheck(hipSetDevice(result.local_device_idx));
-    ncclCheck(ncclCommInitRank(&result.nccl_comm, result.num_processes, nccl_id, result.process_rank));
     cudaCheck(hipStreamCreate(&result.nccl_stream));
     // event without timing for maximum performance
     cudaCheck(hipEventCreateWithFlags(&result.compute_nccl_sync, hipEventDisableTiming));
@@ -466,7 +486,9 @@ MultiGpuConfig multi_gpu_config_init(int num_processes, int process_rank, int gp
 
 void multi_gpu_config_free(MultiGpuConfig* config) {
 #ifdef MULTI_GPU
-    ncclCheck(ncclCommDestroy(config->nccl_comm));
+    if (config->nccl_comm != nullptr) {
+        ncclCheck(ncclCommDestroy(config->nccl_comm));
+    }
     cudaCheck(hipStreamDestroy(config->nccl_stream));
     cudaCheck(hipEventDestroy(config->compute_nccl_sync));
     cudaCheck(hipFree(config->unified_buffer));
@@ -479,7 +501,11 @@ void multi_gpu_config_free(MultiGpuConfig* config) {
 void multi_gpu_barrier(const MultiGpuConfig* config) {
 #ifdef MULTI_GPU
     if (config->num_processes > 1) {
+#ifdef USE_MPI
+        mpiCheck(MPI_Barrier(MPI_COMM_WORLD));
+#else
         ncclCheck(ncclAllReduce(config->unified_buffer, config->unified_buffer, sizeof(float), ncclFloat, ncclSum, config->nccl_comm, config->nccl_stream));
+#endif
     }
     cudaCheck(hipDeviceSynchronize());
 #endif
@@ -526,6 +552,48 @@ void multi_gpu_async_reduce_gradient(
     // can enqueue new work to the GPU right away.
     cudaCheck(hipEventRecord(config->compute_nccl_sync, compute_stream));
     cudaCheck(hipStreamWaitEvent(config->nccl_stream, config->compute_nccl_sync));
+
+#ifdef USE_MPI
+    // We must wait for compute to finish before we copy to CPU
+    cudaCheck(hipStreamSynchronize(config->nccl_stream));
+    for (int i = 0; i < N; ++i) {
+        if(config->zero_stage == 0) {
+            floatX* cpu_buf = (floatX*)malloc(pointers_sizes[i] * sizeof(floatX));
+            cudaCheck(hipMemcpy(cpu_buf, pointers[i], pointers_sizes[i] * sizeof(floatX), hipMemcpyDeviceToHost));
+            
+            floatX* cpu_recv = (floatX*)malloc(pointers_sizes[i] * sizeof(floatX));
+            mpiCheck(MPI_Allreduce(cpu_buf, cpu_recv, pointers_sizes[i], MPI_FLOATX, MPI_SUM, MPI_COMM_WORLD));
+            
+            // Average the gradients
+            for (size_t j = 0; j < pointers_sizes[i]; ++j) {
+                cpu_recv[j] /= config->num_processes;
+            }
+            
+            cudaCheck(hipMemcpy(pointers[i], cpu_recv, pointers_sizes[i] * sizeof(floatX), hipMemcpyHostToDevice));
+            free(cpu_buf);
+            free(cpu_recv);
+        } else if(config->zero_stage == 1) {
+            assert(pointers_sizes[i] % config->num_processes == 0);
+            size_t shard_size = pointers_sizes[i] / config->num_processes;
+            ptrdiff_t shard_offset = (ptrdiff_t)shard_size * config->process_rank;
+            
+            floatX* cpu_buf = (floatX*)malloc(pointers_sizes[i] * sizeof(floatX));
+            cudaCheck(hipMemcpy(cpu_buf, pointers[i], pointers_sizes[i] * sizeof(floatX), hipMemcpyDeviceToHost));
+            
+            floatX* cpu_recv = (floatX*)malloc(shard_size * sizeof(floatX));
+            mpiCheck(MPI_Reduce_scatter_block(cpu_buf, cpu_recv, shard_size, MPI_FLOATX, MPI_SUM, MPI_COMM_WORLD));
+            
+            // Average the gradients
+            for (size_t j = 0; j < shard_size; ++j) {
+                cpu_recv[j] /= config->num_processes;
+            }
+            
+            cudaCheck(hipMemcpy(pointers[i] + shard_offset, cpu_recv, shard_size * sizeof(floatX), hipMemcpyHostToDevice));
+            free(cpu_buf);
+            free(cpu_recv);
+        }
+    }
+#else
     ncclCheck(ncclGroupStart()); // NCCL group: aggregate all pointers in a single NCCL GPU kernel.
     for (int i = 0; i < N; ++i) {
         if(config->zero_stage == 0) {
@@ -548,6 +616,7 @@ void multi_gpu_async_reduce_gradient(
         }
     }
     ncclCheck(ncclGroupEnd());
+#endif
 #endif
 }
 
@@ -582,11 +651,17 @@ float multi_gpu_cpu_float_sum(float value, MultiGpuConfig* config) {
 #ifdef MULTI_GPU
     if (config->num_processes == 1) return value;
 
+#ifdef USE_MPI
+    float recv_value;
+    mpiCheck(MPI_Allreduce(&value, &recv_value, 1, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD));
+    return recv_value;
+#else
     float* unified_buffer = config->unified_buffer;
     *unified_buffer = value;
     ncclCheck(ncclAllReduce(unified_buffer, unified_buffer, sizeof(float), ncclFloat, ncclSum, config->nccl_comm, config->nccl_stream));
     cudaCheck(hipDeviceSynchronize());
     return *unified_buffer;
+#endif
 #else
     return value;
 #endif

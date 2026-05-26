@@ -1,4 +1,4 @@
-#include "hip/hip_runtime.h"
+#include "cuda_common.h"
 /*
 The GPT-2 Encoder, which combines two encodings: token and position
 In the forward pass, both encodings are added together

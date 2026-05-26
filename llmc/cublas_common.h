@@ -7,8 +7,15 @@ cuBLAS related utils
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include "cuda_common.h"
+
+#if defined(__HIP_PLATFORM_AMD__)
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
+#else
+#include <cublas_v2.h>
+#include <cublasLt.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // cuBLAS Precision settings
